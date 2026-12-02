@@ -150,7 +150,7 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'id', 'code', 'title', 'description', 'instructorId', 'instructorName',
-          'status', 'level', 'thumbnail', 'totalLectures', 'isPublished', 'createdAt', 'updatedAt'
+          'status', 'level', 'thumbnail', 'zoomLink', 'totalLectures', 'isPublished', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
         data.id == courseId &&
@@ -173,6 +173,7 @@ service cloud.firestore {
         data.level in ['Beginner', 'Intermediate', 'Advanced'] &&
         data.thumbnail is string &&
         data.thumbnail.size() <= 2048 &&
+        (!('zoomLink' in data) || (data.zoomLink is string && data.zoomLink.size() <= 2048)) &&
         data.totalLectures is number &&
         data.totalLectures >= 0 &&
         data.totalLectures <= 1000 &&
@@ -267,7 +268,7 @@ service cloud.firestore {
         (data.storagePath == '' || data.storagePath.matches('^courses/' + courseId + '/recordings/.*\\.mp4$')) &&
         data.videoUrl is string &&
         data.videoUrl.size() <= 2048 &&
-        (data.storagePath.size() > 0 || data.videoUrl.size() > 0 || ('teaserUrl' in data && data.teaserUrl.size() > 0)) &&
+        (data.storagePath.size() > 0 || data.videoUrl.size() > 0 || ('teaserUrl' in data && data.teaserUrl.size() > 0) || ('teaserStoragePath' in data && data.teaserStoragePath.size() > 0)) &&
         data.mimeType == 'video/mp4' &&
         data.nonDownloadable == true &&
         data.nonShareable == true &&
@@ -612,6 +613,51 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidLibraryResource(data, resourceId) {
+      return data.keys().hasAll([
+          'id', 'title', 'description', 'resourceKind', 'mediaUrl', 'embedUrl',
+          'storagePath', 'thumbnailUrl', 'authorOrSpeaker', 'category',
+          'durationOrPages', 'courseId', 'isPublished', 'uploadedBy',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'title', 'description', 'resourceKind', 'mediaUrl', 'embedUrl',
+          'storagePath', 'thumbnailUrl', 'authorOrSpeaker', 'category',
+          'durationOrPages', 'courseId', 'isPublished', 'uploadedBy',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == resourceId &&
+        data.title is string &&
+        data.title.size() >= 1 &&
+        data.title.size() <= 200 &&
+        data.description is string &&
+        data.description.size() <= 3000 &&
+        data.resourceKind is string &&
+        data.resourceKind in ['playlist', 'recording', 'book'] &&
+        data.mediaUrl is string &&
+        data.mediaUrl.size() >= 1 &&
+        data.mediaUrl.size() <= 2048 &&
+        data.embedUrl is string &&
+        data.embedUrl.size() <= 2048 &&
+        data.storagePath is string &&
+        data.storagePath.size() <= 512 &&
+        data.thumbnailUrl is string &&
+        data.thumbnailUrl.size() <= 2048 &&
+        data.authorOrSpeaker is string &&
+        data.authorOrSpeaker.size() <= 160 &&
+        data.category is string &&
+        data.category.size() <= 120 &&
+        data.durationOrPages is string &&
+        data.durationOrPages.size() <= 60 &&
+        data.courseId is string &&
+        data.courseId.size() <= 128 &&
+        data.isPublished is bool &&
+        isValidId(data.uploadedBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // ==================== COLLECTION MATCH BLOCKS ====================
 
     // Admins Privilege Source of Truth
@@ -779,7 +825,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'code', 'title', 'description', 'instructorId', 'instructorName',
-          'status', 'level', 'thumbnail', 'totalLectures', 'isPublished', 'updatedAt'
+          'status', 'level', 'thumbnail', 'zoomLink', 'totalLectures', 'isPublished', 'updatedAt'
         ]);
       allow delete: if isValidId(courseId) && isAdmin();
 
@@ -1213,6 +1259,34 @@ service cloud.firestore {
       allow delete: if isValidId(reviewId) &&
         isVerifiedUser() &&
         (existing().authorId == request.auth.uid || isAdmin());
+    }
+
+    // Academic Library Resources (Publicly Readable Playlists, Recordings & Books; Admin-Managed Writes)
+    match /libraryResources/{resourceId} {
+      allow get: if isValidId(resourceId) && (
+        (resource != null && existing().isPublished == true) ||
+        isAdmin()
+      );
+      allow list: if resource.data.isPublished == true;
+      allow create: if isValidId(resourceId) &&
+        isAdmin() &&
+        isValidLibraryResource(incoming(), resourceId) &&
+        incoming().uploadedBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(resourceId) &&
+        isAdmin() &&
+        isValidLibraryResource(incoming(), resourceId) &&
+        incoming().id == existing().id &&
+        incoming().uploadedBy == existing().uploadedBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'description', 'resourceKind', 'mediaUrl', 'embedUrl',
+          'storagePath', 'thumbnailUrl', 'authorOrSpeaker', 'category',
+          'durationOrPages', 'courseId', 'isPublished', 'updatedAt'
+        ]);
+      allow delete: if isValidId(resourceId) && isAdmin();
     }
   }
 }

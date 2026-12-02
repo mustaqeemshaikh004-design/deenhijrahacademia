@@ -4,6 +4,7 @@ import {
   query,
   where,
   getDoc,
+  getDocs,
   setDoc,
   updateDoc,
   deleteDoc,
@@ -43,7 +44,10 @@ import type {
   CustomNavItem,
   CourseReview,
   InstructorReview,
+  LibraryResource,
+  LibraryResourceKind,
 } from '../types';
+import { convertMediaUrlToEmbed } from '../utils/mediaUrlHelper';
 
 export const CHANCELLOR_EMAIL = 'mustaqeemshaikh004@gmail.com';
 
@@ -363,6 +367,9 @@ export async function parseApiJsonResponse<T = Record<string, unknown>>(
     }
   }
 
+  const isPayloadTooLarge =
+    res.status === 413 || trimmed.toLowerCase().includes('request entity too large');
+
   const isHtmlOrNotFound =
     res.status === 404 ||
     trimmed.toLowerCase().startsWith('<!doctype') ||
@@ -374,10 +381,52 @@ export async function parseApiJsonResponse<T = Record<string, unknown>>(
     status: res.status,
     data: null,
     isJson: false,
-    errorMessage: isHtmlOrNotFound
-      ? 'The backend service route is currently unavailable on this host. You can still sign in directly with Google (Firebase) below.'
+    errorMessage: isPayloadTooLarge
+      ? 'The uploaded file exceeds the server payload limit. Please choose a smaller image or compress it below 3 MB.'
+      : isHtmlOrNotFound
+      ? 'The backend API service route could not be reached on this host. Ensure the /api server deployment is active.'
       : fallbackError,
   };
+}
+
+export function isUnauthorizedDomainError(message: string | null | undefined): boolean {
+  if (!message) return false;
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('authorized domains') ||
+    lower.includes('auth/unauthorized-domain') ||
+    lower.includes('not authorized for firebase')
+  );
+}
+
+export function getFirebaseAuthorizedDomainHelp(): {
+  projectId: string;
+  hostname: string;
+  consoleUrl: string;
+} {
+  const hostname =
+    typeof window !== 'undefined' && window.location.hostname
+      ? window.location.hostname
+      : 'deenhijrahacademiaglobal.vercel.app';
+  const projectId = firebaseConfig.projectId;
+  return {
+    projectId,
+    hostname,
+    consoleUrl: `https://console.firebase.google.com/project/${encodeURIComponent(
+      projectId
+    )}/authentication/settings`,
+  };
+}
+
+export async function readApiResponseJson<T = unknown>(
+  res: Response,
+  fallbackError = 'Unable to process server response.'
+): Promise<T> {
+  const parsed = await parseApiJsonResponse<T>(res, fallbackError);
+  if (!parsed.ok || !parsed.isJson || parsed.data === null) {
+    throw new Error(parsed.errorMessage || fallbackError);
+  }
+  return parsed.data;
 }
 
 export function buildVerifiedUserFromFirebase(
@@ -643,9 +692,8 @@ export async function saveUserThemePreferenceToServer(
         ...(email ? { email } : {}),
       }),
     });
-    if (!res.ok) return null;
-    const updated = (await res.json()) as User;
-    return updated;
+    const parsed = await parseApiJsonResponse<User>(res);
+    return parsed.ok && parsed.isJson ? parsed.data : null;
   } catch {
     return null;
   }
@@ -736,8 +784,8 @@ export async function saveReadNotificationsToServer(
         ...(email ? { email } : {}),
       }),
     });
-    if (!res.ok) return null;
-    return (await res.json()) as User;
+    const parsed = await parseApiJsonResponse<User>(res);
+    return parsed.ok && parsed.isJson ? parsed.data : null;
   } catch {
     return null;
   }
@@ -1016,6 +1064,156 @@ export async function uploadBrandingAssetToStorage(
   return { downloadUrl, storagePath };
 }
 
+export async function uploadLibraryAssetToStorage(
+  folder: 'recordings' | 'books' | 'thumbnails',
+  resourceId: string,
+  file: File,
+  onProgress?: (percent: number) => void
+): Promise<{ downloadUrl: string; storagePath: string; fileSize: string }> {
+  if (!isFirebaseChancellorSignedIn()) {
+    throw new Error('CHANCELLOR_GOOGLE_AUTH_REQUIRED');
+  }
+
+  const safeId = assertValidBlueprintId(resourceId, 'resourceId');
+  let ext = 'bin';
+  let contentType = file.type || 'application/octet-stream';
+
+  if (folder === 'recordings') {
+    const isMp4 = contentType === 'video/mp4' || file.name.toLowerCase().endsWith('.mp4');
+    if (!isMp4) throw new Error('Library video recording must be an .mp4 file.');
+    if (file.size <= 0 || file.size > BLUEPRINT_LIMITS.MAX_VIDEO_BYTES) {
+      throw new Error('MP4 recording must be under 500 MB.');
+    }
+    ext = 'mp4';
+    contentType = 'video/mp4';
+  } else if (folder === 'books') {
+    const isPdf = contentType === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+    if (!isPdf) throw new Error('Library book upload must be a .pdf file.');
+    if (file.size <= 0 || file.size > 50 * 1024 * 1024) {
+      throw new Error('Library PDF book must be under 50 MB.');
+    }
+    ext = 'pdf';
+    contentType = 'application/pdf';
+  } else {
+    const allowedImages = ['image/jpeg', 'image/png', 'image/webp', 'image/svg+xml'];
+    if (!allowedImages.includes(contentType)) {
+      throw new Error('Thumbnail must be JPG, PNG, WebP, or SVG.');
+    }
+    if (file.size <= 0 || file.size > BLUEPRINT_LIMITS.MAX_THUMBNAIL_BYTES) {
+      throw new Error('Thumbnail must be under 10 MB.');
+    }
+    ext =
+      contentType === 'image/png'
+        ? 'png'
+        : contentType === 'image/webp'
+        ? 'webp'
+        : contentType === 'image/svg+xml'
+        ? 'svg'
+        : 'jpg';
+  }
+
+  const storagePath = `library/${folder}/${safeId}_${Date.now()}.${ext}`;
+  const storageRef = ref(storage, storagePath);
+
+  await new Promise<void>((resolve, reject) => {
+    const uploadTask = uploadBytesResumable(storageRef, file, {
+      contentType,
+      cacheControl: 'public,max-age=86400',
+      customMetadata: {
+        resourceId: safeId,
+        visibility: 'public',
+      },
+    });
+
+    uploadTask.on(
+      'state_changed',
+      (snap) => {
+        if (onProgress && snap.totalBytes > 0) {
+          onProgress(Math.round((snap.bytesTransferred / snap.totalBytes) * 100));
+        }
+      },
+      (err) => reject(err),
+      () => resolve()
+    );
+  });
+
+  const downloadUrl = await getDownloadURL(storageRef);
+  return { downloadUrl, storagePath, fileSize: formatFileSize(file.size) };
+}
+
+export async function syncLibraryResourceToFirestore(
+  resource: LibraryResource
+): Promise<void> {
+  if (!isFirebaseChancellorSignedIn() || !auth.currentUser) return;
+
+  const safeId = assertValidBlueprintId(resource.id, 'resourceId');
+  const docPath = `libraryResources/${safeId}`;
+  const normalized = convertMediaUrlToEmbed(resource.mediaUrl, resource.resourceKind);
+  const validKind: LibraryResourceKind =
+    resource.resourceKind === 'playlist' || resource.resourceKind === 'book'
+      ? resource.resourceKind
+      : 'recording';
+
+  try {
+    const resRef = doc(db, 'libraryResources', safeId);
+    const snap = await getDoc(resRef);
+    const ts = serverTimestamp();
+
+    const payload = {
+      id: safeId,
+      title: clampString(resource.title, BLUEPRINT_LIMITS.TITLE_MAX_LEN, 'Untitled Resource'),
+      description: clampString(resource.description, BLUEPRINT_LIMITS.DESCRIPTION_MAX_LEN, ''),
+      resourceKind: validKind,
+      mediaUrl: clampString(resource.mediaUrl, BLUEPRINT_LIMITS.URL_MAX_LEN, normalized.mediaUrl),
+      embedUrl: clampString(
+        resource.embedUrl || normalized.embedUrl,
+        BLUEPRINT_LIMITS.URL_MAX_LEN,
+        ''
+      ),
+      storagePath: clampString(resource.storagePath, BLUEPRINT_LIMITS.STORAGE_PATH_MAX_LEN, ''),
+      thumbnailUrl: clampString(resource.thumbnailUrl, BLUEPRINT_LIMITS.URL_MAX_LEN, ''),
+      authorOrSpeaker: clampString(resource.authorOrSpeaker, 160, 'Deen Hijrah Faculty'),
+      category: clampString(resource.category, 120, 'General'),
+      durationOrPages: clampString(resource.durationOrPages, 60, ''),
+      courseId: clampString(resource.courseId, BLUEPRINT_LIMITS.ID_MAX_LEN, ''),
+      isPublished: resource.isPublished !== false,
+      uploadedBy: auth.currentUser.uid,
+      updatedAt: ts,
+    };
+
+    if (!snap.exists()) {
+      await setDoc(resRef, { ...payload, createdAt: ts });
+    } else {
+      const { id: _id, uploadedBy: _ub, ...updatable } = payload;
+      await updateDoc(resRef, updatable);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, docPath);
+  }
+}
+
+export async function deleteLibraryResourceFromFirestore(
+  resourceId: string,
+  storagePath?: string
+): Promise<void> {
+  if (!isFirebaseChancellorSignedIn()) return;
+  const safeId = assertValidBlueprintId(resourceId, 'resourceId');
+  const docPath = `libraryResources/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'libraryResources', safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, docPath);
+  }
+
+  if (storagePath && storagePath.startsWith('library/')) {
+    try {
+      await deleteObject(ref(storage, storagePath));
+    } catch {
+      // Ignore missing bucket object
+    }
+  }
+}
+
 // ==================== FIRESTORE COURSE, ENROLLMENT & STREAMING SYNC ====================
 
 export async function syncCourseToFirestore(course: Course): Promise<void> {
@@ -1047,6 +1245,7 @@ export async function syncCourseToFirestore(course: Course): Promise<void> {
       status: course.status,
       level: course.level,
       thumbnail: clampString(course.thumbnail, BLUEPRINT_LIMITS.URL_MAX_LEN),
+      zoomLink: clampString(course.zoomLink || '', BLUEPRINT_LIMITS.URL_MAX_LEN),
       totalLectures: Math.min(1000, Math.max(0, Number(course.totalLectures) || 0)),
       isPublished: true,
       updatedAt: ts,
@@ -1062,8 +1261,9 @@ export async function syncCourseToFirestore(course: Course): Promise<void> {
     handleFirestoreError(error, OperationType.WRITE, coursePath);
   }
 
-  // Sync video archives into guarded recordingCatalog and recordings subcollections
+  // Sync approved MP4 archives into guarded recordingCatalog and recordings subcollections
   for (const rec of course.videoArchives || []) {
+    if (rec.approvalStatus === 'pending' || rec.mimeType === 'video/webm') continue;
     await saveRecordingToFirestore(safeCourseId, rec, true);
   }
 }
@@ -1079,12 +1279,31 @@ export async function deleteCourseFromFirestore(courseId: string): Promise<void>
   }
 }
 
+export async function reconcileFirestoreCourses(authoritativeCourseIds: string[]): Promise<void> {
+  if (!isFirebaseChancellorSignedIn()) return;
+  const keepIds = new Set(authoritativeCourseIds);
+  const path = 'courses';
+  try {
+    const q = query(collection(db, 'courses'), where('isPublished', '==', true));
+    const snapshot = await getDocs(q);
+    for (const d of snapshot.docs) {
+      const courseId = String(d.data()?.id || d.id || '');
+      if (!keepIds.has(d.id) && !keepIds.has(courseId)) {
+        await deleteDoc(doc(db, 'courses', d.id));
+      }
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
 export async function saveRecordingToFirestore(
   courseId: string,
   recording: CompletedVideoArchive,
   skipParentCheck = false
 ): Promise<void> {
   if (!isFirebaseChancellorSignedIn() || !auth.currentUser) return;
+  if (recording.approvalStatus === 'pending' || recording.mimeType === 'video/webm') return;
 
   const safeCourseId = assertValidBlueprintId(courseId, 'courseId');
   const safeRecId = assertValidBlueprintId(recording.id, 'recordingId');
@@ -1852,6 +2071,7 @@ export function subscribeToCourses(
           status: data.status,
           level: data.level,
           thumbnail: data.thumbnail || 'fallback://course',
+          zoomLink: typeof data.zoomLink === 'string' ? data.zoomLink : '',
           totalLectures: Number(data.totalLectures) || 0,
         };
       });
@@ -2080,6 +2300,49 @@ export function subscribeToInstructorReviews(
   );
 }
 
+export function subscribeToLibraryResources(
+  onData: (items: LibraryResource[]) => void,
+  onError?: (err: Error) => void
+): Unsubscribe {
+  const path = 'libraryResources';
+  const q = query(collection(db, 'libraryResources'), where('isPublished', '==', true));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items: LibraryResource[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        const kind: LibraryResourceKind =
+          data.resourceKind === 'playlist' || data.resourceKind === 'book'
+            ? data.resourceKind
+            : 'recording';
+        const mediaUrl = String(data.mediaUrl || '');
+        const normalized = convertMediaUrlToEmbed(mediaUrl, kind);
+        return {
+          id: String(data.id || d.id),
+          title: String(data.title || 'Academic Resource'),
+          description: String(data.description || ''),
+          resourceKind: kind,
+          mediaUrl,
+          embedUrl: String(data.embedUrl || normalized.embedUrl || mediaUrl),
+          storagePath: typeof data.storagePath === 'string' && data.storagePath ? data.storagePath : undefined,
+          thumbnailUrl: String(data.thumbnailUrl || 'fallback://course'),
+          authorOrSpeaker: String(data.authorOrSpeaker || 'Deen Hijrah Faculty'),
+          category: String(data.category || 'General'),
+          durationOrPages: String(data.durationOrPages || ''),
+          courseId: typeof data.courseId === 'string' && data.courseId ? data.courseId : undefined,
+          isPublished: data.isPublished !== false,
+          uploadedBy: String(data.uploadedBy || 'admin-mustaqeem'),
+          createdAt: toIsoString(data.createdAt),
+          updatedAt: toIsoString(data.updatedAt),
+        };
+      });
+      items.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+      onData(items);
+    },
+    wrapSnapshotError(OperationType.GET, path, onError)
+  );
+}
+
 export function subscribeToUserAccount(
   uid: string,
   onPatch: (patch: Partial<User>) => void,
@@ -2190,7 +2453,18 @@ export function subscribeToEnrolledCourseRecordings(
                 ? data.recordedAt
                 : toIsoString(data.createdAt),
             videoUrl: '',
+            teaserUrl: typeof data.teaserUrl === 'string' ? data.teaserUrl : undefined,
+            teaserStoragePath:
+              typeof data.teaserStoragePath === 'string' ? data.teaserStoragePath : undefined,
             thumbnailUrl: typeof data.thumbnailUrl === 'string' ? data.thumbnailUrl : '',
+            supplementaryPdfUrl:
+              typeof data.supplementaryPdfUrl === 'string' ? data.supplementaryPdfUrl : undefined,
+            supplementaryPdfName:
+              typeof data.supplementaryPdfName === 'string' ? data.supplementaryPdfName : undefined,
+            supplementaryPdfStoragePath:
+              typeof data.supplementaryPdfStoragePath === 'string'
+                ? data.supplementaryPdfStoragePath
+                : undefined,
             isOrientation: Boolean(data.isOrientation),
             mimeType: 'video/mp4',
             syncedFromZoomWebhook: false,
@@ -2214,6 +2488,7 @@ export function subscribeToEnrolledCourseRecordings(
 export type SmartAssetKind =
   | 'course_thumbnail'
   | 'recording_thumbnail'
+  | 'library_thumbnail'
   | 'event_poster'
   | 'hero_poster'
   | 'hero_image'
@@ -2236,6 +2511,99 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
+function inferImageMimeType(file: File): string {
+  const raw = (file.type || '').toLowerCase().trim();
+  if (raw === 'image/jpg') return 'image/jpeg';
+  if (raw && raw !== 'application/octet-stream') return raw;
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  return '';
+}
+
+async function compressImageFileForUpload(
+  file: File,
+  maxDimension = 1600,
+  targetMaxBytes = 2.6 * 1024 * 1024
+): Promise<File> {
+  const effectiveMime = inferImageMimeType(file);
+  if (
+    typeof document === 'undefined' ||
+    typeof URL === 'undefined' ||
+    effectiveMime === 'image/svg+xml' ||
+    !['image/jpeg', 'image/png', 'image/webp'].includes(effectiveMime)
+  ) {
+    return file;
+  }
+
+  let objectUrl = '';
+  try {
+    objectUrl = URL.createObjectURL(file);
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Unable to decode selected image.'));
+      el.src = objectUrl;
+    });
+
+    const srcW = img.naturalWidth || img.width;
+    const srcH = img.naturalHeight || img.height;
+    if (!srcW || !srcH) return file;
+
+    const longest = Math.max(srcW, srcH);
+    let dimCap = maxDimension;
+    let quality = 0.86;
+    const outMime = effectiveMime === 'image/jpeg' ? 'image/jpeg' : 'image/webp';
+    const ext = outMime === 'image/jpeg' ? 'jpg' : 'webp';
+    const baseName = file.name.replace(/\.[^.]+$/, '') || 'image';
+
+    if (longest <= dimCap && file.size <= 350 * 1024) {
+      return file;
+    }
+
+    let bestBlob: Blob | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const scale = longest > dimCap ? dimCap / longest : 1;
+      const targetW = Math.max(1, Math.round(srcW * scale));
+      const targetH = Math.max(1, Math.round(srcH * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) break;
+      ctx.drawImage(img, 0, 0, targetW, targetH);
+
+      const blob = await new Promise<Blob | null>((resolve) => {
+        canvas.toBlob((b) => resolve(b), outMime, quality);
+      });
+      if (blob && blob.size > 0) {
+        bestBlob = blob;
+        if (blob.size <= targetMaxBytes) {
+          break;
+        }
+      }
+      dimCap = Math.max(720, Math.round(dimCap * 0.72));
+      quality = Math.max(0.65, quality - 0.12);
+    }
+
+    if (!bestBlob || bestBlob.size <= 0) return file;
+    if (bestBlob.size >= file.size && longest <= maxDimension) return file;
+
+    return new File([bestBlob], `${baseName}.${ext}`, {
+      type: outMime,
+      lastModified: Date.now(),
+    });
+  } catch {
+    return file;
+  } finally {
+    if (objectUrl) {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+}
+
 export async function uploadAssetSmart(
   kind: SmartAssetKind,
   file: File,
@@ -2245,8 +2613,9 @@ export async function uploadAssetSmart(
   const allowedAvatarTypes = ['image/jpeg', 'image/png', 'image/webp'];
   const allowedImageTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/svg+xml'];
   const allowed = kind === 'avatar' ? allowedAvatarTypes : allowedImageTypes;
+  const inferredMime = inferImageMimeType(file);
 
-  if (!allowed.includes(file.type)) {
+  if (!allowed.includes(inferredMime)) {
     throw new Error(
       kind === 'avatar'
         ? 'Profile picture must be JPG, PNG, or WebP.'
@@ -2264,10 +2633,21 @@ export async function uploadAssetSmart(
     throw new Error(`Image size must be under ${Math.round(maxBytes / (1024 * 1024))} MB.`);
   }
 
+  onProgress?.(15);
+  const uploadFile = await compressImageFileForUpload(
+    file,
+    kind === 'avatar' ? 800 : 1600
+  );
+  const effectiveUploadMime = inferImageMimeType(uploadFile) || inferredMime;
+
   // Prefer Firebase Storage directly when an appropriate verified Google session is active
   if (kind === 'avatar' && auth.currentUser?.emailVerified) {
-    const res = await uploadProfileAvatarToStorage(file, onProgress);
-    return { url: res.avatarUrl, storagePath: res.avatarStoragePath };
+    try {
+      const res = await uploadProfileAvatarToStorage(uploadFile, onProgress);
+      return { url: res.avatarUrl, storagePath: res.avatarStoragePath };
+    } catch {
+      // Fall through to server asset storage
+    }
   }
 
   if (isFirebaseChancellorSignedIn()) {
@@ -2276,37 +2656,75 @@ export async function uploadAssetSmart(
       kind === 'hero_image' ||
       kind === 'custom_logo'
     ) {
-      const res = await uploadBrandingAssetToStorage(kind, file, onProgress);
-      return { url: res.downloadUrl, storagePath: res.storagePath };
+      try {
+        const res = await uploadBrandingAssetToStorage(kind, uploadFile, onProgress);
+        return { url: res.downloadUrl, storagePath: res.storagePath };
+      } catch {
+        // Fall through to server asset storage
+      }
+    }
+    if (kind === 'course_thumbnail') {
+      try {
+        const res = await uploadRecordingThumbnailToStorage(
+          meta.courseId || 'catalog',
+          meta.recordingId || `course_cover_${Date.now()}`,
+          uploadFile,
+          onProgress
+        );
+        return { url: res.thumbnailUrl, storagePath: res.thumbnailStoragePath };
+      } catch {
+        // Fall through to server asset storage
+      }
     }
     if (kind === 'recording_thumbnail' && meta.courseId && meta.recordingId) {
-      const res = await uploadRecordingThumbnailToStorage(
-        meta.courseId,
-        meta.recordingId,
-        file,
-        onProgress
-      );
-      return { url: res.thumbnailUrl, storagePath: res.thumbnailStoragePath };
+      try {
+        const res = await uploadRecordingThumbnailToStorage(
+          meta.courseId,
+          meta.recordingId,
+          uploadFile,
+          onProgress
+        );
+        return { url: res.thumbnailUrl, storagePath: res.thumbnailStoragePath };
+      } catch {
+        // Fall through to server asset storage
+      }
+    }
+    if (kind === 'library_thumbnail') {
+      try {
+        const res = await uploadLibraryAssetToStorage(
+          'thumbnails',
+          meta.recordingId || `lib_thumb_${Date.now()}`,
+          uploadFile,
+          onProgress
+        );
+        return { url: res.downloadUrl, storagePath: res.storagePath };
+      } catch {
+        // Fall through to server asset storage
+      }
     }
   }
 
-  // Durable Cloud SQL / Server asset upload (no forced Google popup required)
-  onProgress?.(25);
-  const dataBase64 = await readFileAsBase64(file);
+  // Durable Cloud SQL / Server asset upload (compressed for serverless compatibility)
+  onProgress?.(35);
+  const dataBase64 = await readFileAsBase64(uploadFile);
   onProgress?.(65);
   const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
   const response = await fetch('/api/uploads/asset', {
     method: 'POST',
+    credentials: 'include',
     headers,
     body: JSON.stringify({
       kind,
-      fileName: file.name,
-      mimeType: file.type,
+      fileName: uploadFile.name,
+      mimeType: effectiveUploadMime,
       dataBase64,
     }),
   });
-  const data = await response.json();
-  if (!response.ok || !data?.url) {
+  const data = await readApiResponseJson<{ url?: string; error?: string }>(
+    response,
+    'Failed to persist uploaded image asset.'
+  );
+  if (!data?.url) {
     throw new Error(data?.error || 'Failed to persist uploaded image asset.');
   }
   onProgress?.(100);
@@ -2314,7 +2732,7 @@ export async function uploadAssetSmart(
 }
 
 export async function uploadPdfDocumentSmart(
-  kind: 'supplementary_pdf' | 'assessment_attachment' | 'course_material' | 'student_submission',
+  kind: 'supplementary_pdf' | 'assessment_attachment' | 'course_material' | 'student_submission' | 'library_book',
   file: File,
   onProgress?: (percent: number) => void
 ): Promise<{ url: string; fileName: string; sizeBytes: number; storagePath: string }> {
@@ -2343,8 +2761,29 @@ export async function uploadPdfDocumentSmart(
     throw new Error(
       kind === 'student_submission'
         ? 'Please upload a PDF, Word, PowerPoint, Excel, TXT/MD, ZIP, or image file.'
+        : kind === 'library_book'
+        ? 'Library book uploads must be in .pdf format.'
         : 'Supplementary materials must be uploaded as a .pdf file.'
     );
+  }
+
+  if (kind === 'library_book' && isFirebaseChancellorSignedIn()) {
+    try {
+      const res = await uploadLibraryAssetToStorage(
+        'books',
+        `lib_book_${Date.now()}`,
+        file,
+        onProgress
+      );
+      return {
+        url: res.downloadUrl,
+        fileName: file.name,
+        sizeBytes: file.size,
+        storagePath: res.storagePath,
+      };
+    } catch {
+      // Fall through to server PDF storage
+    }
   }
 
   onProgress?.(25);
@@ -2353,6 +2792,7 @@ export async function uploadPdfDocumentSmart(
   const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
   const response = await fetch('/api/uploads/pdf', {
     method: 'POST',
+    credentials: 'include',
     headers,
     body: JSON.stringify({
       kind,
@@ -2361,8 +2801,13 @@ export async function uploadPdfDocumentSmart(
       dataBase64,
     }),
   });
-  const data = await response.json();
-  if (!response.ok || !data?.url) {
+  const data = await readApiResponseJson<{
+    url?: string;
+    fileName?: string;
+    sizeBytes?: number;
+    error?: string;
+  }>(response, 'Failed to upload document.');
+  if (!data?.url) {
     throw new Error(data?.error || 'Failed to upload document.');
   }
   onProgress?.(100);
@@ -2374,8 +2819,55 @@ export async function uploadPdfDocumentSmart(
   };
 }
 
+export async function appendAuthQueryToStreamUrl(rawUrl: string): Promise<string> {
+  let out = (rawUrl || '').trim();
+  if (!out) return '';
+  if (!out.startsWith('/api/courses/') && !out.startsWith('/api/docs/')) {
+    return out;
+  }
+  const token = getStoredSessionToken();
+  if (token && !out.includes('st=')) {
+    const sep = out.includes('?') ? '&' : '?';
+    out = `${out}${sep}st=${encodeURIComponent(token)}`;
+  }
+  if (!out.includes('ft=')) {
+    const idToken = await getFirebaseIdToken();
+    if (idToken) {
+      const sep = out.includes('?') ? '&' : '?';
+      out = `${out}${sep}ft=${encodeURIComponent(idToken)}`;
+    }
+  }
+  return out;
+}
+
+function parseXhrUploadError(status: number, responseText: string): string {
+  const trimmed = (responseText || '').trim();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed) as { error?: string; message?: string };
+      if (typeof parsed?.error === 'string' && parsed.error) return parsed.error;
+      if (typeof parsed?.message === 'string' && parsed.message) return parsed.message;
+    } catch {
+      // Ignore JSON syntax errors
+    }
+  }
+  const lower = trimmed.toLowerCase();
+  if (status === 413 || lower.includes('request entity too large')) {
+    return 'Video exceeds this host’s serverless request limit (4.5 MB). Sign in with Google (Chancellor) for Firebase Storage uploads up to 500 MB, or paste a hosted stream URL.';
+  }
+  if (
+    status === 404 ||
+    lower.startsWith('<!doctype') ||
+    lower.startsWith('<html') ||
+    lower.includes('page could not be found')
+  ) {
+    return 'Video upload API route could not be reached on this host (HTTP ' + status + ').';
+  }
+  return `Upload failed (HTTP ${status || 'Network'}).`;
+}
+
 export async function uploadMp4VideoSmart(
-  kind: 'course_recording' | 'course_teaser' | 'hero_video' | 'live_recording',
+  kind: 'course_recording' | 'course_teaser' | 'hero_video' | 'live_recording' | 'library_recording',
   file: File | Blob,
   opts: { courseId?: string; recordingId?: string; isOrientation?: boolean; fileName?: string } = {},
   onProgress?: (percent: number) => void
@@ -2384,7 +2876,10 @@ export async function uploadMp4VideoSmart(
   const lowerName = fileName.toLowerCase();
   const mime = (file.type || '').toLowerCase();
   const isWebm = mime.includes('webm') || lowerName.endsWith('.webm');
-  const isMp4 = mime === 'video/mp4' || lowerName.endsWith('.mp4');
+  const isMp4 =
+    mime.startsWith('video/mp4') ||
+    mime === 'video/x-m4v' ||
+    lowerName.endsWith('.mp4');
 
   if (kind !== 'live_recording' && !isMp4) {
     throw new Error('Video upload must strictly be in .mp4 format (video/mp4).');
@@ -2400,26 +2895,67 @@ export async function uploadMp4VideoSmart(
     throw new Error(`Video file size must be under ${Math.round(maxBytes / (1024 * 1024))} MB.`);
   }
 
-  // Use Firebase Storage directly if Chancellor is signed in via Google for MP4 uploads
+  // Prefer Firebase Storage directly if Chancellor is signed in via Google,
+  // with clean fallback to Express /api/uploads/video if Storage CORS/rules fail.
   if (isFirebaseChancellorSignedIn() && isMp4 && file instanceof File) {
     if ((kind === 'course_recording' || kind === 'course_teaser') && opts.courseId && opts.recordingId) {
-      const isTeaser = kind === 'course_teaser';
-      const res = await uploadCourseRecordingToStorage(
-        opts.courseId,
-        opts.recordingId,
-        file,
-        isTeaser ? true : Boolean(opts.isOrientation),
-        onProgress
-      );
-      return { streamUrl: '', storagePath: res.storagePath, fileSize: res.fileSize };
+      try {
+        const isTeaser = kind === 'course_teaser';
+        const res = await uploadCourseRecordingToStorage(
+          opts.courseId,
+          opts.recordingId,
+          file,
+          isTeaser ? true : Boolean(opts.isOrientation),
+          onProgress
+        );
+        let directTeaserUrl = '';
+        if (isTeaser) {
+          try {
+            directTeaserUrl = await getDownloadURL(ref(storage, res.storagePath));
+          } catch {
+            // ProtectedVideoPlayer also resolves teaserStoragePath via getBlob/getDownloadURL
+          }
+        }
+        return {
+          streamUrl: directTeaserUrl,
+          storagePath: res.storagePath,
+          fileSize: res.fileSize,
+        };
+      } catch (fbErr) {
+        console.warn('Firebase Storage course video upload failed, falling back to server upload:', fbErr);
+        onProgress?.(2);
+      }
+    }
+    if (kind === 'library_recording') {
+      try {
+        const res = await uploadLibraryAssetToStorage(
+          'recordings',
+          opts.recordingId || `lib_vid_${Date.now()}`,
+          file,
+          onProgress
+        );
+        return {
+          streamUrl: res.downloadUrl,
+          storagePath: res.storagePath,
+          fileSize: res.fileSize,
+        };
+      } catch (fbErr) {
+        console.warn('Firebase Storage library video upload failed, falling back to server upload:', fbErr);
+        onProgress?.(2);
+      }
     }
     if (kind === 'hero_video') {
-      const res = await uploadBrandingAssetToStorage('hero_video', file, onProgress);
-      return {
-        streamUrl: res.downloadUrl,
-        storagePath: res.storagePath,
-        fileSize: formatFileSize(file.size),
-      };
+      try {
+        const res = await uploadBrandingAssetToStorage('hero_video', file, onProgress);
+        return {
+          streamUrl: res.downloadUrl,
+          storagePath: res.storagePath,
+          fileSize: formatFileSize(file.size),
+        };
+      } catch (fbErr) {
+        console.warn('Firebase Storage hero video upload failed, falling back to server upload:', fbErr);
+        onProgress?.(2);
+      }
     }
   }
 
@@ -2435,6 +2971,8 @@ export async function uploadMp4VideoSmart(
   const payload = await new Promise<{ streamUrl: string; fileSize: string }>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `/api/uploads/video?${params.toString()}`);
+    xhr.withCredentials = true;
+    xhr.timeout = 10 * 60 * 1000;
     Object.entries(authHeaders).forEach(([k, v]) => {
       xhr.setRequestHeader(k, v);
     });
@@ -2447,23 +2985,30 @@ export async function uploadMp4VideoSmart(
     };
 
     xhr.onload = () => {
-      try {
-        const parsed = JSON.parse(xhr.responseText || '{}');
-        if (xhr.status >= 200 && xhr.status < 300 && parsed.streamUrl) {
-          onProgress?.(100);
-          resolve({
-            streamUrl: parsed.streamUrl,
-            fileSize: parsed.fileSize || formatFileSize(file.size),
-          });
-        } else {
+      const trimmed = (xhr.responseText || '').trim();
+      if (trimmed.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(trimmed) as { streamUrl?: string; fileSize?: string; error?: string };
+          if (xhr.status >= 200 && xhr.status < 300 && parsed.streamUrl) {
+            onProgress?.(100);
+            resolve({
+              streamUrl: parsed.streamUrl,
+              fileSize: parsed.fileSize || formatFileSize(file.size),
+            });
+            return;
+          }
           reject(new Error(parsed.error || `Upload failed (HTTP ${xhr.status}).`));
+          return;
+        } catch {
+          // Fall through to structured non-JSON error parser
         }
-      } catch {
-        reject(new Error(`Upload failed (HTTP ${xhr.status}).`));
       }
+      reject(new Error(parseXhrUploadError(xhr.status, xhr.responseText)));
     };
 
     xhr.onerror = () => reject(new Error('Network error while uploading video file.'));
+    xhr.ontimeout = () => reject(new Error('Video upload timed out. Please retry with a stable connection.'));
+    xhr.onabort = () => reject(new Error('Video upload was canceled.'));
     xhr.send(file);
   });
 
@@ -2482,6 +3027,33 @@ export interface VerifiedStreamResult {
   verifiedByRules: boolean;
 }
 
+export async function resolveStorageObjectStreamUrl(
+  storagePath: string
+): Promise<{ streamUrl: string; isObjectUrl: boolean }> {
+  const storageRef = ref(storage, storagePath);
+  try {
+    const blob = await getBlob(storageRef);
+    const typedBlob =
+      blob.type === 'video/mp4' || blob.type === 'video/webm'
+        ? blob
+        : new Blob([blob], { type: 'video/mp4' });
+    return {
+      streamUrl: URL.createObjectURL(typedBlob),
+      isObjectUrl: true,
+    };
+  } catch (error: unknown) {
+    const code = (error as { code?: string })?.code || '';
+    if (code === 'storage/unauthorized' || code === 'storage/unauthenticated') {
+      throw new Error('Firebase Storage denied access to this protected MP4 recording.');
+    }
+    const directUrl = await getDownloadURL(storageRef);
+    return {
+      streamUrl: directUrl,
+      isObjectUrl: false,
+    };
+  }
+}
+
 export async function verifyAndResolveMp4Stream(
   courseId: string,
   recording: CompletedVideoArchive,
@@ -2495,6 +3067,7 @@ export async function verifyAndResolveMp4Stream(
     recording.storagePath &&
       recording.storagePath.startsWith(`courses/${safeCourseId}/recordings/`)
   );
+  const directVideoUrl = (recording.videoUrl || '').trim();
 
   const isAuthorized = Boolean(recording.isOrientation || isEnrolledLocally || isAdminViewer);
   if (!isAuthorized) {
@@ -2504,19 +3077,12 @@ export async function verifyAndResolveMp4Stream(
   // If recording does not live in Firebase Storage, resolve directly via local/SQL access controls
   // without triggering Firestore PERMISSION_DENIED on nonexistent /courses/.../recordings docs.
   if (!hasStoragePath) {
-    let streamUrl = (recording.videoUrl || '').trim();
+    let streamUrl = directVideoUrl;
     if (!streamUrl) {
       throw new Error('No playable MP4 source found for this recording.');
     }
 
-    if (streamUrl.startsWith('/api/courses/')) {
-      const token = getStoredSessionToken();
-      if (token && !streamUrl.includes('st=')) {
-        const sep = streamUrl.includes('?') ? '&' : '?';
-        streamUrl = `${streamUrl}${sep}st=${encodeURIComponent(token)}`;
-      }
-    }
-
+    streamUrl = await appendAuthQueryToStreamUrl(streamUrl);
     return {
       streamUrl,
       isObjectUrl: false,
@@ -2524,13 +3090,21 @@ export async function verifyAndResolveMp4Stream(
     };
   }
 
-  // Firebase Storage backed recording: require verified Google auth for non-orientation streams
+  // Firebase Storage backed recording: if non-Google user already has a direct videoUrl, use it cleanly
   if (!recording.isOrientation && (!fbUser || !fbUser.emailVerified)) {
+    if (directVideoUrl) {
+      const authedUrl = await appendAuthQueryToStreamUrl(directVideoUrl);
+      return {
+        streamUrl: authedUrl,
+        isObjectUrl: false,
+        verifiedByRules: false,
+      };
+    }
     throw new Error('FIREBASE_AUTH_REQUIRED');
   }
 
   let verifiedStoragePath = recording.storagePath || '';
-  let verifiedVideoUrl = recording.videoUrl || '';
+  let verifiedVideoUrl = directVideoUrl;
   let verifiedByRules = false;
 
   // Step 1: Verify authorization directly against Firestore /courses/{courseId}/recordings/{recordingId}
@@ -2598,9 +3172,11 @@ export async function verifyAndResolveMp4Stream(
     const storageRef = ref(storage, verifiedStoragePath);
     try {
       const blob = await getBlob(storageRef);
-      const mp4Blob =
-        blob.type === 'video/mp4' ? blob : new Blob([blob], { type: 'video/mp4' });
-      const blobUrl = URL.createObjectURL(mp4Blob);
+      const typedBlob =
+        blob.type === 'video/mp4' || blob.type === 'video/webm'
+          ? blob
+          : new Blob([blob], { type: 'video/mp4' });
+      const blobUrl = URL.createObjectURL(typedBlob);
       return {
         streamUrl: blobUrl,
         isObjectUrl: true,
@@ -2611,7 +3187,7 @@ export async function verifyAndResolveMp4Stream(
       if (code === 'storage/unauthorized' || code === 'storage/unauthenticated') {
         throw new Error('Firebase Storage denied access to this protected MP4 recording.');
       }
-      if (verifiedByRules) {
+      if (verifiedByRules || isAuthorized) {
         const directUrl = await getDownloadURL(storageRef);
         return {
           streamUrl: directUrl,
@@ -2624,7 +3200,7 @@ export async function verifyAndResolveMp4Stream(
   }
 
   return {
-    streamUrl: verifiedVideoUrl,
+    streamUrl: await appendAuthQueryToStreamUrl(verifiedVideoUrl),
     isObjectUrl: false,
     verifiedByRules,
   };

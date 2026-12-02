@@ -19,7 +19,12 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import { CompletedVideoArchive, Course, User } from '../types';
-import { getAuthHeaders, uploadMp4VideoSmart } from '../services/firebaseService';
+import {
+  getAuthHeaders,
+  readApiResponseJson,
+  uploadMp4VideoSmart,
+} from '../services/firebaseService';
+import { formatScheduleWithUSReference } from '../utils/timezone';
 
 export interface LiveSessionContext {
   mode: 'host' | 'student';
@@ -32,6 +37,10 @@ export interface LiveSessionContext {
   meetingId: string;
   meetingPasscode?: string;
   joinUrl?: string;
+  timeUtcOrIso?: string;
+  dayOfWeek?: string;
+  sourceTimezone?: string;
+  sourceTime?: string;
 }
 
 interface LiveClassroomModalProps {
@@ -75,6 +84,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const canvasIntervalRef = useRef<number | null>(null);
+  const recordingUploadPromiseRef = useRef<Promise<void> | null>(null);
+  const recordingUploadResolveRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     if (!session) return;
@@ -269,6 +280,9 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
 
       const recorder = new MediaRecorder(recordStream, { mimeType });
       chunksRef.current = [];
+      recordingUploadPromiseRef.current = new Promise<void>((resolve) => {
+        recordingUploadResolveRef.current = resolve;
+      });
 
       recorder.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) {
@@ -284,6 +298,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
         const blob = new Blob(chunksRef.current, { type: mimeType.split(';')[0] || 'video/webm' });
         if (blob.size <= 0) {
           setRecordingError('Recorded session was empty.');
+          recordingUploadResolveRef.current?.();
+          recordingUploadResolveRef.current = null;
           return;
         }
 
@@ -320,24 +336,33 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
               storagePath: uploadRes.storagePath,
               thumbnailUrl: courses.find((c) => c.id === targetCourseId)?.thumbnail || 'fallback://course',
               duration: durationLabel,
+              mimeType: ext === 'mp4' ? 'video/mp4' : 'video/webm',
               isOrientation: false,
               syncedFromZoomWebhook: true,
+              approvalStatus: 'pending',
+              sourceMeetingTitle: session.title,
+              uploadedByRole: 'live_session',
+              meetingId: session.meetingId,
               fileSize: uploadRes.fileSize,
             }),
           });
 
-          const savedRec = await saveResp.json();
-          if (!saveResp.ok) {
-            throw new Error(savedRec?.error || 'Failed to archive class recording.');
-          }
+          const savedRec = await readApiResponseJson<CompletedVideoArchive>(
+            saveResp,
+            'Failed to archive class recording.'
+          );
 
           onRecordingSaved(targetCourseId, savedRec);
-          setRecordingMessage('Live class recording permanently saved to Course Recordings.');
+          setRecordingMessage(
+            'Recording saved to Admin & Teacher Pending Recordings Box for review before student publishing.'
+          );
         } catch (err: any) {
-          setRecordingError(err?.message || 'Failed to publish recording.');
+          setRecordingError(err?.message || 'Failed to save recording to Pending Recordings Box.');
         } finally {
           setSavingRecording(false);
           setUploadProgress(0);
+          recordingUploadResolveRef.current?.();
+          recordingUploadResolveRef.current = null;
         }
       };
 
@@ -358,13 +383,28 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
   };
 
   const handleCopyInvite = () => {
-    const shareUrl = `${window.location.origin}/?tab=classroom&room=${session.meetingId.replace(/\s+/g, '')}`;
+    const shareUrl =
+      session.joinUrl && session.joinUrl.startsWith('http')
+        ? session.joinUrl
+        : `${window.location.origin}/?tab=classroom&room=${session.meetingId.replace(/\s+/g, '')}`;
     navigator.clipboard?.writeText(shareUrl).catch(() => {});
     setCopiedId(true);
     setTimeout(() => setCopiedId(false), 2000);
   };
 
   const handleEndOrLeave = async () => {
+    if (isHost && recorderRef.current && recorderRef.current.state !== 'inactive') {
+      setIsRecording(false);
+      setSavingRecording(true);
+      recorderRef.current.stop();
+    }
+    if (recordingUploadPromiseRef.current) {
+      await Promise.race([
+        recordingUploadPromiseRef.current,
+        new Promise<void>((resolve) => window.setTimeout(resolve, 15000)),
+      ]);
+      recordingUploadPromiseRef.current = null;
+    }
     if (isHost && onMeetingEnded) {
       await onMeetingEnded({
         courseId: session.courseId,
@@ -382,13 +422,23 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
           session.meetingPasscode ? `?pwd=${session.meetingPasscode}` : ''
         }`;
 
+  const dualTiming = session.timeUtcOrIso
+    ? formatScheduleWithUSReference({
+        timeUtcOrIso: session.timeUtcOrIso,
+        dayOfWeek: session.dayOfWeek,
+        sourceTimezone: session.sourceTimezone,
+        sourceTime: session.sourceTime,
+        targetTimezone: currentUser.timezone,
+      })
+    : null;
+
   return (
     <AnimatePresence>
       <motion.div
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
         exit={{ opacity: 0 }}
-        className="fixed inset-0 z-50 flex flex-col bg-slate-950/95 text-slate-100 backdrop-blur-xl"
+        className="min-h-[calc(100vh-4rem)] flex flex-col bg-slate-950 text-slate-100"
       >
         {/* Top Live Header */}
         <div className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-6 py-3.5 border-b border-slate-800 bg-slate-900/90">
@@ -404,6 +454,9 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
               <p className="text-xs text-slate-400 truncate">
                 Instructor: <span className="text-cyan-400 font-medium">{session.instructorName}</span>
                 {session.courseTitle ? ` • ${session.courseTitle}` : ''}
+                {dualTiming
+                  ? ` • Your Time: ${dualTiming.localDayStr} ${dualTiming.localTimeStr} (${dualTiming.studentTzShort}) | US: ${dualTiming.usTimeStr} ${dualTiming.usTzShort}`
+                  : ''}
               </p>
             </div>
           </div>
@@ -560,7 +613,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
                       className="px-4 py-2 rounded-xl bg-rose-500 hover:bg-rose-400 text-white font-bold text-xs inline-flex items-center gap-2 transition"
                     >
                       <Square className="w-3.5 h-3.5 fill-white" />
-                      <span>Stop & Publish Recording</span>
+                      <span>Stop & Save to Pending Box</span>
                     </button>
                   )}
                 </div>
@@ -570,7 +623,7 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
             {savingRecording && (
               <div className="p-3 rounded-xl bg-cyan-500/10 border border-cyan-500/30 text-xs text-cyan-300 flex items-center gap-2.5">
                 <Loader2 className="w-4 h-4 animate-spin" />
-                <span>Uploading and archiving recorded lecture to course recordings ({uploadProgress}%)...</span>
+                <span>Uploading and saving recorded lecture to Admin &amp; Teacher Pending Recordings Box ({uploadProgress}%)...</span>
               </div>
             )}
             {recordingMessage && (
@@ -623,8 +676,8 @@ export const LiveClassroomModal: React.FC<LiveClassroomModalProps> = ({
               <h4 className="font-bold text-white text-sm">Classroom Recording Policy</h4>
               <p className="leading-relaxed text-slate-400">
                 {isHost
-                  ? 'Click "Start Recording Class" to record audio, camera, or screen share. Stopping the recording automatically publishes it permanently to the selected Course Recordings library.'
-                  : 'Your live attendance is automatically logged with your local timezone. Recorded lectures are published into your Course Syllabus modal upon session completion.'}
+                  ? 'Click "Start Recording Class" to capture audio, camera, or screen share. Stopping the recording (or ending the session) saves it into the Admin & Teacher Pending Recordings Box for review before student release.'
+                  : 'Your live attendance is automatically logged with your local timezone. Recorded lectures appear in your Course Recordings library once approved by your instructor or admin.'}
               </p>
             </div>
           </div>

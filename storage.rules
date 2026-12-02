@@ -105,5 +105,23 @@ service firebase.storage {
         );
       allow delete: if isBootstrapChancellor();
     }
+
+    // Academic Library Media (Publicly readable MP4 lecture streams, PDF books, and library cover thumbnails)
+    match /library/{assetFolder}/{fileName} {
+      allow get: if assetFolder in ['recordings', 'books', 'thumbnails'] && (
+        isVerifiedUser() ||
+        (resource.metadata != null && 'visibility' in resource.metadata && resource.metadata['visibility'] == 'public')
+      );
+      allow list: if false;
+      allow create, update: if isBootstrapChancellor() &&
+        assetFolder in ['recordings', 'books', 'thumbnails'] &&
+        request.resource.size > 0 &&
+        request.resource.size <= 500 * 1024 * 1024 && (
+          (assetFolder == 'recordings' && request.resource.contentType == 'video/mp4') ||
+          (assetFolder == 'books' && request.resource.contentType == 'application/pdf') ||
+          (assetFolder == 'thumbnails' && request.resource.contentType.matches('image/(jpeg|png|webp|svg\\+xml)'))
+        );
+      allow delete: if isBootstrapChancellor() && assetFolder in ['recordings', 'books', 'thumbnails'];
+    }
   }
 }

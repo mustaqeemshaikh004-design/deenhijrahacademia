@@ -69,6 +69,7 @@ let seedPromise: Promise<void> | null = null;
 const DEFAULT_NAV_ITEMS: CustomNavItem[] = [
   { id: 'nav-home', label: 'Home', key: 'home', isSystem: true },
   { id: 'nav-courses', label: 'Courses', key: 'courses', isSystem: true },
+  { id: 'nav-library', label: 'Library', key: 'library', isSystem: true },
   { id: 'nav-preregister', label: 'Pre-Register', key: 'pre-register', isSystem: true },
   { id: 'nav-faculty', label: 'Faculty', key: 'faculty', isSystem: true },
   { id: 'nav-blogs', label: 'Articles', key: 'blogs', isSystem: true },
@@ -78,9 +79,13 @@ const DEFAULT_NAV_ITEMS: CustomNavItem[] = [
 ];
 
 function isLegacyDefaultNav(items?: CustomNavItem[] | null): boolean {
-  if (!items || items.length !== 6) return true;
-  const legacyKeys = ['home', 'courses', 'blogs', 'faculty', 'about', 'contact'];
-  return items.every((item, i) => item.key === legacyKeys[i]);
+  if (!items || items.length === 0) return true;
+  const legacyKeys6 = ['home', 'courses', 'blogs', 'faculty', 'about', 'contact'];
+  if (items.length === 6 && items.every((item, i) => item.key === legacyKeys6[i])) {
+    return true;
+  }
+  const legacyKeys8 = ['home', 'courses', 'pre-register', 'faculty', 'blogs', 'counseling', 'about', 'contact'];
+  return items.length === 8 && items.every((item, i) => item.key === legacyKeys8[i]);
 }
 
 export async function ensureInitialSqlBootstrap(): Promise<void> {
@@ -190,10 +195,22 @@ export async function listCoursesFromSql(): Promise<Course[]> {
       status: c.status as Course['status'],
       level: c.level as Course['level'],
       thumbnail: normalizeMediaToken(c.thumbnail, 'fallback://course'),
+      zoomLink: (c.zoomLink || '').trim(),
       totalLectures: c.totalLectures,
       maxSpots: c.maxSpots ?? 50,
       durationLabel: c.durationLabel || '12 Weeks',
       enrollmentDeadlineUtc: c.enrollmentDeadlineUtc || '',
+      subtitle: typeof (c.courseInfoJson as any)?.subtitle === 'string' ? (c.courseInfoJson as any).subtitle : undefined,
+      extendedOverview: typeof (c.courseInfoJson as any)?.extendedOverview === 'string' ? (c.courseInfoJson as any).extendedOverview : undefined,
+      outcomes: Array.isArray((c.courseInfoJson as any)?.outcomes) ? (c.courseInfoJson as any).outcomes : undefined,
+      prerequisites: Array.isArray((c.courseInfoJson as any)?.prerequisites) ? (c.courseInfoJson as any).prerequisites : undefined,
+      targetAudience: typeof (c.courseInfoJson as any)?.targetAudience === 'string' ? (c.courseInfoJson as any).targetAudience : undefined,
+      textbooksAndSources: Array.isArray((c.courseInfoJson as any)?.textbooksAndSources) ? (c.courseInfoJson as any).textbooksAndSources : undefined,
+      certificationPolicy: typeof (c.courseInfoJson as any)?.certificationPolicy === 'string' ? (c.courseInfoJson as any).certificationPolicy : undefined,
+      language: typeof (c.courseInfoJson as any)?.language === 'string' ? (c.courseInfoJson as any).language : undefined,
+      tuitionLabel: typeof (c.courseInfoJson as any)?.tuitionLabel === 'string' ? (c.courseInfoJson as any).tuitionLabel : undefined,
+      tuitionNote: typeof (c.courseInfoJson as any)?.tuitionNote === 'string' ? (c.courseInfoJson as any).tuitionNote : undefined,
+      scheduleSummary: typeof (c.courseInfoJson as any)?.scheduleSummary === 'string' ? (c.courseInfoJson as any).scheduleSummary : undefined,
       modules: c.modulesJson || [],
       schedules: c.schedulesJson || [],
       materials: (c.materialsJson || []).map((m) => ({
@@ -224,11 +241,15 @@ export async function listCoursesFromSql(): Promise<Course[]> {
           supplementaryPdfUrl: r.supplementaryPdfUrl || undefined,
           supplementaryPdfName: r.supplementaryPdfName || undefined,
           supplementaryPdfStoragePath: r.supplementaryPdfStoragePath || undefined,
-          mimeType: 'video/mp4',
+          mimeType: r.mimeType === 'video/webm' ? 'video/webm' : 'video/mp4',
           nonDownloadable: r.nonDownloadable,
           nonShareable: r.nonShareable,
           isOrientation: r.isOrientation,
           syncedFromZoomWebhook: r.syncedFromZoomWebhook,
+          approvalStatus: r.approvalStatus === 'pending' ? 'pending' : 'approved',
+          sourceMeetingTitle: r.sourceMeetingTitle || undefined,
+          uploadedByRole: (r.uploadedByRole as CompletedVideoArchive['uploadedByRole']) || undefined,
+          meetingId: r.meetingId || undefined,
           fileSize: r.fileSize,
         })),
     }));
@@ -253,6 +274,7 @@ export async function createCourseInSql(course: Course): Promise<Course> {
         status: course.status,
         level: course.level,
         thumbnail: course.thumbnail,
+        zoomLink: (course.zoomLink || '').trim(),
         totalLectures: course.totalLectures,
         maxSpots: Math.max(1, Number(course.maxSpots) || 50),
         durationLabel: (course.durationLabel || '12 Weeks').trim(),
@@ -261,6 +283,19 @@ export async function createCourseInSql(course: Course): Promise<Course> {
         schedulesJson: course.schedules || [],
         materialsJson: course.materials || [],
         assignmentsJson: course.assignments || [],
+        courseInfoJson: {
+          ...(course.subtitle !== undefined ? { subtitle: course.subtitle } : {}),
+          ...(course.extendedOverview !== undefined ? { extendedOverview: course.extendedOverview } : {}),
+          ...(course.outcomes !== undefined ? { outcomes: course.outcomes } : {}),
+          ...(course.prerequisites !== undefined ? { prerequisites: course.prerequisites } : {}),
+          ...(course.targetAudience !== undefined ? { targetAudience: course.targetAudience } : {}),
+          ...(course.textbooksAndSources !== undefined ? { textbooksAndSources: course.textbooksAndSources } : {}),
+          ...(course.certificationPolicy !== undefined ? { certificationPolicy: course.certificationPolicy } : {}),
+          ...(course.language !== undefined ? { language: course.language } : {}),
+          ...(course.tuitionLabel !== undefined ? { tuitionLabel: course.tuitionLabel } : {}),
+          ...(course.tuitionNote !== undefined ? { tuitionNote: course.tuitionNote } : {}),
+          ...(course.scheduleSummary !== undefined ? { scheduleSummary: course.scheduleSummary } : {}),
+        },
       })
       .onConflictDoUpdate({
         target: courses.id,
@@ -273,6 +308,7 @@ export async function createCourseInSql(course: Course): Promise<Course> {
           status: course.status,
           level: course.level,
           thumbnail: course.thumbnail,
+          zoomLink: (course.zoomLink || '').trim(),
           totalLectures: course.totalLectures,
           maxSpots: Math.max(1, Number(course.maxSpots) || 50),
           durationLabel: (course.durationLabel || '12 Weeks').trim(),
@@ -281,6 +317,19 @@ export async function createCourseInSql(course: Course): Promise<Course> {
           schedulesJson: course.schedules || [],
           materialsJson: course.materials || [],
           assignmentsJson: course.assignments || [],
+          courseInfoJson: {
+            ...(course.subtitle !== undefined ? { subtitle: course.subtitle } : {}),
+            ...(course.extendedOverview !== undefined ? { extendedOverview: course.extendedOverview } : {}),
+            ...(course.outcomes !== undefined ? { outcomes: course.outcomes } : {}),
+            ...(course.prerequisites !== undefined ? { prerequisites: course.prerequisites } : {}),
+            ...(course.targetAudience !== undefined ? { targetAudience: course.targetAudience } : {}),
+            ...(course.textbooksAndSources !== undefined ? { textbooksAndSources: course.textbooksAndSources } : {}),
+            ...(course.certificationPolicy !== undefined ? { certificationPolicy: course.certificationPolicy } : {}),
+            ...(course.language !== undefined ? { language: course.language } : {}),
+            ...(course.tuitionLabel !== undefined ? { tuitionLabel: course.tuitionLabel } : {}),
+            ...(course.tuitionNote !== undefined ? { tuitionNote: course.tuitionNote } : {}),
+            ...(course.scheduleSummary !== undefined ? { scheduleSummary: course.scheduleSummary } : {}),
+          },
           updatedAt: new Date(),
         },
       });
@@ -379,11 +428,15 @@ export async function upsertRecordingInSql(
         supplementaryPdfUrl: rec.supplementaryPdfUrl || '',
         supplementaryPdfName: rec.supplementaryPdfName || '',
         supplementaryPdfStoragePath: rec.supplementaryPdfStoragePath || '',
-        mimeType: 'video/mp4',
+        mimeType: rec.mimeType === 'video/webm' ? 'video/webm' : 'video/mp4',
         nonDownloadable: true,
         nonShareable: true,
         isOrientation: Boolean(rec.isOrientation),
         syncedFromZoomWebhook: Boolean(rec.syncedFromZoomWebhook),
+        approvalStatus: rec.approvalStatus === 'pending' ? 'pending' : 'approved',
+        sourceMeetingTitle: rec.sourceMeetingTitle || '',
+        uploadedByRole: rec.uploadedByRole || 'admin',
+        meetingId: rec.meetingId || '',
         fileSize: rec.fileSize || '180 MB',
         recordedAt: rec.recordedAt || new Date().toISOString(),
       })
@@ -401,8 +454,13 @@ export async function upsertRecordingInSql(
           supplementaryPdfUrl: rec.supplementaryPdfUrl || '',
           supplementaryPdfName: rec.supplementaryPdfName || '',
           supplementaryPdfStoragePath: rec.supplementaryPdfStoragePath || '',
+          mimeType: rec.mimeType === 'video/webm' ? 'video/webm' : 'video/mp4',
           isOrientation: Boolean(rec.isOrientation),
           syncedFromZoomWebhook: Boolean(rec.syncedFromZoomWebhook),
+          approvalStatus: rec.approvalStatus === 'pending' ? 'pending' : 'approved',
+          sourceMeetingTitle: rec.sourceMeetingTitle || '',
+          uploadedByRole: rec.uploadedByRole || 'admin',
+          meetingId: rec.meetingId || '',
           fileSize: rec.fileSize || '180 MB',
         },
       });
@@ -450,6 +508,15 @@ export async function updateRecordingInSql(
         ...(patch.isOrientation !== undefined
           ? { isOrientation: Boolean(patch.isOrientation) }
           : {}),
+        ...(patch.mimeType !== undefined
+          ? { mimeType: patch.mimeType === 'video/webm' ? 'video/webm' : 'video/mp4' }
+          : {}),
+        ...(patch.approvalStatus !== undefined
+          ? { approvalStatus: patch.approvalStatus === 'pending' ? 'pending' : 'approved' }
+          : {}),
+        ...(patch.sourceMeetingTitle !== undefined ? { sourceMeetingTitle: patch.sourceMeetingTitle } : {}),
+        ...(patch.uploadedByRole !== undefined ? { uploadedByRole: patch.uploadedByRole } : {}),
+        ...(patch.meetingId !== undefined ? { meetingId: patch.meetingId } : {}),
         ...(patch.fileSize !== undefined ? { fileSize: patch.fileSize } : {}),
       })
       .where(and(eq(recordings.id, recordingId), eq(recordings.courseId, courseId)))
@@ -471,11 +538,15 @@ export async function updateRecordingInSql(
       supplementaryPdfUrl: r.supplementaryPdfUrl || undefined,
       supplementaryPdfName: r.supplementaryPdfName || undefined,
       supplementaryPdfStoragePath: r.supplementaryPdfStoragePath || undefined,
-      mimeType: 'video/mp4',
+      mimeType: r.mimeType === 'video/webm' ? 'video/webm' : 'video/mp4',
       nonDownloadable: r.nonDownloadable,
       nonShareable: r.nonShareable,
       isOrientation: r.isOrientation,
       syncedFromZoomWebhook: r.syncedFromZoomWebhook,
+      approvalStatus: r.approvalStatus === 'pending' ? 'pending' : 'approved',
+      sourceMeetingTitle: r.sourceMeetingTitle || undefined,
+      uploadedByRole: (r.uploadedByRole as CompletedVideoArchive['uploadedByRole']) || undefined,
+      meetingId: r.meetingId || undefined,
       fileSize: r.fileSize,
     };
   } catch (error) {
@@ -509,11 +580,15 @@ export async function getRawRecordingFromSql(
       supplementaryPdfUrl: r.supplementaryPdfUrl || undefined,
       supplementaryPdfName: r.supplementaryPdfName || undefined,
       supplementaryPdfStoragePath: r.supplementaryPdfStoragePath || undefined,
-      mimeType: 'video/mp4',
+      mimeType: r.mimeType === 'video/webm' ? 'video/webm' : 'video/mp4',
       nonDownloadable: r.nonDownloadable,
       nonShareable: r.nonShareable,
       isOrientation: r.isOrientation,
       syncedFromZoomWebhook: r.syncedFromZoomWebhook,
+      approvalStatus: r.approvalStatus === 'pending' ? 'pending' : 'approved',
+      sourceMeetingTitle: r.sourceMeetingTitle || undefined,
+      uploadedByRole: (r.uploadedByRole as CompletedVideoArchive['uploadedByRole']) || undefined,
+      meetingId: r.meetingId || undefined,
       fileSize: r.fileSize,
     };
   } catch (error) {
@@ -1035,6 +1110,7 @@ export async function findOrCreateStudentByEmailInSql(params: {
   lastName: string;
   gender: 'male' | 'female';
   email: string;
+  timezone?: string | null;
 }): Promise<User> {
   try {
     await ensureInitialSqlBootstrap();
@@ -1044,7 +1120,18 @@ export async function findOrCreateStudentByEmailInSql(params: {
       .where(eq(users.email, params.email));
 
     if (existing[0]) {
-      const row = existing[0];
+      let row = existing[0];
+      const nextTz = (params.timezone || '').trim();
+      if (nextTz && row.timezone !== nextTz) {
+        const updatedRows = await db
+          .update(users)
+          .set({ timezone: nextTz, updatedAt: new Date() })
+          .where(eq(users.uid, row.uid))
+          .returning();
+        if (updatedRows[0]) {
+          row = updatedRows[0];
+        }
+      }
       return {
         id: row.uid,
         firstName: row.firstName,
@@ -1071,6 +1158,7 @@ export async function findOrCreateStudentByEmailInSql(params: {
         email: params.email,
         role: 'student',
         gender: params.gender,
+        timezone: params.timezone ? params.timezone.trim() : null,
       })
       .returning();
 
@@ -1118,6 +1206,7 @@ export async function updateCourseInSql(
         status: merged.status,
         level: merged.level,
         thumbnail: merged.thumbnail,
+        zoomLink: (merged.zoomLink || '').trim(),
         totalLectures: merged.totalLectures,
         maxSpots: Math.max(1, Number(merged.maxSpots) || 50),
         durationLabel: (merged.durationLabel || '12 Weeks').trim(),
@@ -1126,6 +1215,19 @@ export async function updateCourseInSql(
         schedulesJson: merged.schedules || [],
         materialsJson: merged.materials || [],
         assignmentsJson: merged.assignments || [],
+        courseInfoJson: {
+          ...(merged.subtitle !== undefined ? { subtitle: merged.subtitle } : {}),
+          ...(merged.extendedOverview !== undefined ? { extendedOverview: merged.extendedOverview } : {}),
+          ...(merged.outcomes !== undefined ? { outcomes: merged.outcomes } : {}),
+          ...(merged.prerequisites !== undefined ? { prerequisites: merged.prerequisites } : {}),
+          ...(merged.targetAudience !== undefined ? { targetAudience: merged.targetAudience } : {}),
+          ...(merged.textbooksAndSources !== undefined ? { textbooksAndSources: merged.textbooksAndSources } : {}),
+          ...(merged.certificationPolicy !== undefined ? { certificationPolicy: merged.certificationPolicy } : {}),
+          ...(merged.language !== undefined ? { language: merged.language } : {}),
+          ...(merged.tuitionLabel !== undefined ? { tuitionLabel: merged.tuitionLabel } : {}),
+          ...(merged.tuitionNote !== undefined ? { tuitionNote: merged.tuitionNote } : {}),
+          ...(merged.scheduleSummary !== undefined ? { scheduleSummary: merged.scheduleSummary } : {}),
+        },
         updatedAt: new Date(),
       })
       .where(eq(courses.id, courseId));
@@ -1376,8 +1478,14 @@ export async function verifyRecordingAccessInSql(
     }
 
     const isChancellor = userEmail?.toLowerCase() === 'mustaqeemshaikh004@gmail.com';
+    const userRows = userUid
+      ? await db.select().from(users).where(eq(users.uid, userUid))
+      : [];
+    const userRole = userRows[0]?.role;
+    const isStaffOrAdmin = isChancellor || userRole === 'admin' || userRole === 'teacher';
     const enrolled = await isStudentEnrolledInSql(courseId, userUid);
-    const authorized = isChancellor || rec.isOrientation || enrolled;
+    const isPending = rec.approvalStatus === 'pending';
+    const authorized = isPending ? isStaffOrAdmin : (isStaffOrAdmin || rec.isOrientation || enrolled);
 
     return {
       found: true,
@@ -1392,18 +1500,22 @@ export async function verifyRecordingAccessInSql(
         recordedAt: rec.recordedAt,
         videoUrl: authorized ? rec.videoUrl : '',
         storagePath: authorized ? rec.storagePath || undefined : undefined,
-        teaserUrl: rec.teaserUrl || undefined,
-        teaserStoragePath: rec.teaserStoragePath || undefined,
+        teaserUrl: isPending && !authorized ? undefined : rec.teaserUrl || undefined,
+        teaserStoragePath: isPending && !authorized ? undefined : rec.teaserStoragePath || undefined,
         thumbnailUrl: rec.thumbnailUrl || undefined,
         thumbnailStoragePath: rec.thumbnailStoragePath || undefined,
         supplementaryPdfUrl: authorized ? rec.supplementaryPdfUrl || undefined : undefined,
         supplementaryPdfName: authorized ? rec.supplementaryPdfName || undefined : undefined,
         supplementaryPdfStoragePath: authorized ? rec.supplementaryPdfStoragePath || undefined : undefined,
-        mimeType: 'video/mp4',
+        mimeType: rec.mimeType === 'video/webm' ? 'video/webm' : 'video/mp4',
         nonDownloadable: rec.nonDownloadable,
         nonShareable: rec.nonShareable,
         isOrientation: rec.isOrientation,
         syncedFromZoomWebhook: rec.syncedFromZoomWebhook,
+        approvalStatus: rec.approvalStatus === 'pending' ? 'pending' : 'approved',
+        sourceMeetingTitle: rec.sourceMeetingTitle || undefined,
+        uploadedByRole: (rec.uploadedByRole as CompletedVideoArchive['uploadedByRole']) || undefined,
+        meetingId: rec.meetingId || undefined,
         fileSize: rec.fileSize,
       },
     };
@@ -1428,6 +1540,9 @@ function mapCalendarEventRow(r: typeof calendarEvents.$inferSelect): CalendarEve
     dateStr: r.dateStr || undefined,
     dayOfWeek: r.dayOfWeek || undefined,
     timeUtc: r.timeUtc || undefined,
+    sourceTimezone: r.sourceTimezone || undefined,
+    sourceTime: r.sourceTime || undefined,
+    durationMinutes: r.durationMinutes ?? undefined,
     instructorId: r.instructorId || undefined,
     instructorName: r.instructorName || undefined,
     meetingId: r.meetingId || undefined,
@@ -1476,6 +1591,9 @@ export async function createEventInSql(ev: CalendarEvent): Promise<CalendarEvent
         dateStr: ev.dateStr || '',
         dayOfWeek: ev.dayOfWeek || '',
         timeUtc: ev.timeUtc || '',
+        sourceTimezone: ev.sourceTimezone || 'America/New_York',
+        sourceTime: ev.sourceTime || '',
+        durationMinutes: Math.max(15, Number(ev.durationMinutes) || 90),
         instructorId: ev.instructorId || '',
         instructorName: ev.instructorName || '',
         meetingId: ev.meetingId || '',
@@ -1502,6 +1620,9 @@ export async function createEventInSql(ev: CalendarEvent): Promise<CalendarEvent
           dateStr: ev.dateStr || '',
           dayOfWeek: ev.dayOfWeek || '',
           timeUtc: ev.timeUtc || '',
+          sourceTimezone: ev.sourceTimezone || 'America/New_York',
+          sourceTime: ev.sourceTime || '',
+          durationMinutes: Math.max(15, Number(ev.durationMinutes) || 90),
           instructorId: ev.instructorId || '',
           instructorName: ev.instructorName || '',
           meetingId: ev.meetingId || '',
@@ -1544,6 +1665,9 @@ export async function updateEventInSql(
         ...(patch.dateStr !== undefined ? { dateStr: patch.dateStr || '' } : {}),
         ...(patch.dayOfWeek !== undefined ? { dayOfWeek: patch.dayOfWeek || '' } : {}),
         ...(patch.timeUtc !== undefined ? { timeUtc: patch.timeUtc || '' } : {}),
+        ...(patch.sourceTimezone !== undefined ? { sourceTimezone: patch.sourceTimezone || 'America/New_York' } : {}),
+        ...(patch.sourceTime !== undefined ? { sourceTime: patch.sourceTime || '' } : {}),
+        ...(patch.durationMinutes !== undefined ? { durationMinutes: Math.max(15, Number(patch.durationMinutes) || 90) } : {}),
         ...(patch.instructorId !== undefined ? { instructorId: patch.instructorId || '' } : {}),
         ...(patch.instructorName !== undefined ? { instructorName: patch.instructorName || '' } : {}),
         ...(patch.meetingId !== undefined ? { meetingId: patch.meetingId || '' } : {}),

@@ -1,4 +1,4 @@
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
@@ -20,9 +20,18 @@ import type {
   StudentSubjectProgress,
   FacultyProfile,
   CourseReview,
-  InstructorReview
+  InstructorReview,
+  LibraryResource,
+  LibraryResourceKind,
 } from './src/types.ts';
+import { convertMediaUrlToEmbed } from './src/utils/mediaUrlHelper.ts';
 import { resolveCourseAssessmentById } from './src/utils/moduleQuizHelper.ts';
+import {
+  DEFAULT_AMERICAN_TIMEZONE,
+  isValidTimezone,
+  resolveTimezoneForCountry,
+  zonedDateTimeToUtcIso,
+} from './src/utils/timezone.ts';
 import { isCloudSqlConfigured } from './src/db/index.ts';
 import {
   createTeacherUserInSql,
@@ -85,7 +94,7 @@ import {
   verifyRecordingAccessInSql,
 } from './src/db/repository.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
-import { optionalAuth, requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 
 dotenv.config();
 
@@ -94,10 +103,49 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
+const IS_VERCEL = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
 
-app.use(express.json({ limit: '25mb' }));
+// Allow credentials & cross-origin requests from Vercel / AI Studio hosts
+app.use((req: Request, res: Response, next: NextFunction) => {
+  const origin = req.headers.origin;
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, X-Requested-With, x-session-token, x-admin-session'
+    );
+  }
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
+  next();
+});
+
+// Preserve pre-parsed JSON body when running inside Vercel Node serverless runtime
+app.use((req: Request & { _body?: boolean }, _res: Response, next: NextFunction) => {
+  if (req.body !== undefined && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
+    req._body = true;
+  }
+  next();
+});
+
+app.use(
+  express.json({
+    limit: '35mb',
+    verify: (req: any, _res, buf) => {
+      req.rawBody = buf.toString('utf8');
+    },
+  })
+);
 app.get('/api/health', (_req: Request, res: Response) => {
-  res.status(200).json({ ok: true });
+  res.status(200).json({
+    ok: true,
+    persistence: isCloudSqlConfigured() ? 'cloudsql' : 'local',
+    serverless: IS_VERCEL,
+  });
 });
 
 const SAMPLE_MP4_PATH = path.join(__dirname, 'src', 'assets', 'media', 'sample_lecture.mp4');
@@ -134,17 +182,21 @@ if (apiKey && apiKey !== 'MY_GEMINI_API_KEY') {
   }
 }
 
-// Data Directory and Persistent Storage
-const DATA_DIR = path.join(__dirname, 'data');
+// Data Directory and Persistent Storage (uses /tmp on read-only serverless environments)
+const DATA_DIR = IS_VERCEL ? path.join('/tmp', 'dha-data') : path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const SESSIONS_FILE = path.join(DATA_DIR, 'sessions.json');
 
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-}
-if (!fs.existsSync(UPLOADS_DIR)) {
-  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+try {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(UPLOADS_DIR)) {
+    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  }
+} catch (dirErr) {
+  console.warn('Data directory initialization warning:', dirErr);
 }
 
 export const SECRET_ADMIN_KEY = 'DHA-ADMIN-MUSTAQEEM-SECRET-KEY-786-99';
@@ -272,6 +324,7 @@ const initialDb: DatabaseSchema = {
     customNavItems: [
       { id: 'nav-home', label: 'Home', key: 'home', isSystem: true },
       { id: 'nav-courses', label: 'Courses', key: 'courses', isSystem: true },
+      { id: 'nav-library', label: 'Library', key: 'library', isSystem: true },
       { id: 'nav-preregister', label: 'Pre-Register', key: 'pre-register', isSystem: true },
       { id: 'nav-faculty', label: 'Faculty', key: 'faculty', isSystem: true },
       { id: 'nav-blogs', label: 'Articles', key: 'blogs', isSystem: true },
@@ -314,16 +367,20 @@ function loadDb(): DatabaseSchema {
             videoArchives: Array.isArray(c.videoArchives)
               ? c.videoArchives.map((v) => ({
                   ...v,
-                  videoUrl: sanitizeLegacyVideoUrl(v.videoUrl, '/api/streams/sample/lecture'),
+                  videoUrl: v.storagePath
+                    ? v.videoUrl || ''
+                    : sanitizeLegacyVideoUrl(v.videoUrl, '/api/streams/sample/lecture'),
                 }))
               : [],
           }))
         : initialDb.courses;
 
       const rawNav = Array.isArray(rawSettings.customNavItems) ? rawSettings.customNavItems : [];
-      const legacyNavKeys = ['home', 'courses', 'blogs', 'faculty', 'about', 'contact'];
+      const legacyNavKeys6 = ['home', 'courses', 'blogs', 'faculty', 'about', 'contact'];
+      const legacyNavKeys8 = ['home', 'courses', 'pre-register', 'faculty', 'blogs', 'counseling', 'about', 'contact'];
       const isLegacyNav =
-        rawNav.length === 6 && rawNav.every((n: any, idx: number) => n?.key === legacyNavKeys[idx]);
+        (rawNav.length === 6 && rawNav.every((n: any, idx: number) => n?.key === legacyNavKeys6[idx])) ||
+        (rawNav.length === 8 && rawNav.every((n: any, idx: number) => n?.key === legacyNavKeys8[idx]));
 
       return {
         ...initialDb,
@@ -467,11 +524,17 @@ async function resolveRequestActor(
   req: Request
 ): Promise<{ user: User; isAdmin: boolean; isStaff: boolean } | null> {
   const authHeader = String(req.headers.authorization || '').trim();
-  if (authHeader.startsWith('Bearer ') && !authHeader.startsWith('Bearer dha_')) {
-    const idToken = authHeader.slice('Bearer '.length).trim();
-    if (idToken) {
-      try {
-        const decoded = await adminAuth.verifyIdToken(idToken);
+  const queryFirebaseToken =
+    req.method === 'GET' && typeof req.query?.ft === 'string' ? req.query.ft.trim() : '';
+  const bearerFirebaseToken =
+    authHeader.startsWith('Bearer ') && !authHeader.startsWith('Bearer dha_')
+      ? authHeader.slice('Bearer '.length).trim()
+      : '';
+  const idToken = bearerFirebaseToken || queryFirebaseToken;
+
+  if (idToken) {
+    try {
+      const decoded = await adminAuth.verifyIdToken(idToken);
         const email = (decoded.email || '').toLowerCase();
         const isChancellor = email === CHANCELLOR_EMAIL && decoded.email_verified === true;
         if (isCloudSqlConfigured()) {
@@ -511,7 +574,6 @@ async function resolveRequestActor(
       } catch {
         // Ignore invalid/expired Firebase token and try session token
       }
-    }
   }
 
   const sessionToken = extractSessionToken(req);
@@ -777,6 +839,14 @@ app.post('/api/auth/signup', async (req: Request, res: Response) => {
     const encodedPassword = trimmedPassword ? hashAccessPassword(trimmedPassword) : null;
     const isCustomSignup = Boolean(trimmedCustomEmail || trimmedPassword || resolvedRole === 'teacher');
 
+    const rawTz = typeof timezone === 'string' ? timezone.trim() : '';
+    const derivedTz = resolveTimezoneForCountry(
+      typeof country === 'string' ? country : undefined,
+      typeof city === 'string' ? city : undefined
+    );
+    const resolvedTimezone =
+      rawTz && isValidTimezone(rawTz) ? rawTz : derivedTz || null;
+
     let user: User;
     if (isCloudSqlConfigured()) {
       user = await registerAccountInSql({
@@ -786,7 +856,7 @@ app.post('/api/auth/signup', async (req: Request, res: Response) => {
         role: resolvedRole,
         gender: normalizedGender,
         accessCode: encodedPassword,
-        timezone: typeof timezone === 'string' ? timezone.trim() || null : null,
+        timezone: resolvedTimezone,
         failIfEmailExists: isCustomSignup,
       });
     } else {
@@ -807,7 +877,7 @@ app.post('/api/auth/signup', async (req: Request, res: Response) => {
           email: finalEmail,
           role: resolvedRole,
           gender: normalizedGender,
-          timezone: typeof timezone === 'string' ? timezone.trim() || undefined : undefined,
+          timezone: resolvedTimezone || undefined,
           hasCustomPassword: Boolean(encodedPassword),
           createdAt: new Date().toISOString(),
           lastActive: new Date().toISOString(),
@@ -1204,6 +1274,202 @@ app.post('/api/auth/reset-password', async (req: Request, res: Response) => {
   } catch (error: any) {
     console.error('Reset password failed:', error);
     res.status(500).json({ error: error.message || 'Unable to reset password right now.' });
+  }
+});
+
+// Self-Service Identity-Verified Password Reset (excludes Founding Admin account)
+interface StoredResetTokenRecord {
+  id: string;
+  email: string;
+  userId: string;
+  tokenHash: string;
+  expiresAt: number;
+  createdAt: number;
+}
+
+const PW_RESET_TOKENS_ASSET_ID = 'asset_pw_reset_tokens_index';
+const forgotPasswordAttempts = new Map<string, { count: number; windowStart: number }>();
+
+function checkForgotPasswordRateLimit(emailKey: string): boolean {
+  const now = Date.now();
+  const windowMs = 15 * 60 * 1000;
+  const entry = forgotPasswordAttempts.get(emailKey);
+  if (!entry || now - entry.windowStart > windowMs) {
+    forgotPasswordAttempts.set(emailKey, { count: 1, windowStart: now });
+    return true;
+  }
+  if (entry.count >= 10) {
+    return false;
+  }
+  entry.count += 1;
+  return true;
+}
+
+function sha256Hex(raw: string): string {
+  return crypto.createHash('sha256').update(raw, 'utf-8').digest('hex');
+}
+
+app.post('/api/auth/forgot-password/verify', async (req: Request, res: Response) => {
+  try {
+    const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+    const submittedFirst = String(req.body?.firstName || '').trim().toLowerCase();
+    const submittedLast = String(req.body?.lastName || '').trim().toLowerCase();
+
+    if (!cleanEmail || !submittedFirst || !submittedLast) {
+      return res.status(400).json({
+        error: 'Please enter your registered email address, first name, and last name.',
+      });
+    }
+
+    if (!checkForgotPasswordRateLimit(cleanEmail)) {
+      return res.status(429).json({
+        error: 'Too many password recovery attempts. Please wait 15 minutes before trying again.',
+      });
+    }
+
+    if (cleanEmail === CHANCELLOR_EMAIL) {
+      return res.status(403).json({
+        error:
+          'Founding Administrator accounts cannot be reset via name verification. Please sign in with Google or your Administrator Security Key.',
+      });
+    }
+
+    let matchedUser: User | undefined;
+    if (isCloudSqlConfigured()) {
+      await ensureInitialSqlBootstrap();
+      const cred = await getUserCredentialsByEmailFromSql(cleanEmail);
+      if (cred) matchedUser = cred.user;
+    } else {
+      const localMatch = db.users.find((u) => u.email.toLowerCase() === cleanEmail) as
+        | (User & { accessCode?: string })
+        | undefined;
+      if (localMatch) {
+        const { accessCode: _ac, ...safe } = localMatch;
+        matchedUser = safe;
+      }
+    }
+
+    if (!matchedUser) {
+      return res.status(404).json({
+        error: 'No institutional account matches those details. Check your email or create a new student account.',
+      });
+    }
+
+    if (matchedUser.role === 'admin') {
+      return res.status(403).json({
+        error:
+          'Administrator accounts cannot be recovered via name verification. Use Google Sign-In or existing credentials.',
+      });
+    }
+
+    const expectedFirst = (matchedUser.firstName || '').trim().toLowerCase();
+    const expectedLast = (matchedUser.lastName || '').trim().toLowerCase();
+    if (submittedFirst !== expectedFirst || submittedLast !== expectedLast) {
+      return res.status(401).json({
+        error: 'Registered first and last name do not match our records for this email.',
+      });
+    }
+
+    const resetToken = crypto.randomBytes(24).toString('hex');
+    const now = Date.now();
+    const expiresAt = now + 15 * 60 * 1000;
+    const existingTokens = await readStoredJsonList<StoredResetTokenRecord>(PW_RESET_TOKENS_ASSET_ID);
+    const activeTokens = existingTokens.filter(
+      (t) => t.expiresAt > now && t.email !== cleanEmail
+    );
+    activeTokens.push({
+      id: `pwr-${now}`,
+      email: cleanEmail,
+      userId: matchedUser.id,
+      tokenHash: sha256Hex(resetToken),
+      expiresAt,
+      createdAt: now,
+    });
+    await writeStoredJsonList(PW_RESET_TOKENS_ASSET_ID, 'pw_reset_tokens_index', activeTokens);
+
+    return res.json({
+      verified: true,
+      resetToken,
+      expiresInMinutes: 15,
+      accountName: `${matchedUser.firstName} ${matchedUser.lastName}`.trim(),
+      role: matchedUser.role,
+    });
+  } catch (error: any) {
+    console.error('Forgot password verification failed:', error);
+    res.status(500).json({ error: error.message || 'Unable to verify account identity right now.' });
+  }
+});
+
+app.post('/api/auth/forgot-password/complete', async (req: Request, res: Response) => {
+  try {
+    const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+    const resetToken = String(req.body?.resetToken || '').trim();
+    const newPassword = String(req.body?.newPassword || '').trim();
+
+    if (!cleanEmail || !resetToken || !newPassword) {
+      return res.status(400).json({
+        error: 'Email, verified reset token, and new password are required.',
+      });
+    }
+    if (cleanEmail === CHANCELLOR_EMAIL) {
+      return res.status(403).json({ error: 'Administrator accounts cannot use self-service reset.' });
+    }
+    if (newPassword.length < 6 || newPassword.length > 128) {
+      return res.status(400).json({ error: 'New password must be between 6 and 128 characters.' });
+    }
+
+    const now = Date.now();
+    const existingTokens = await readStoredJsonList<StoredResetTokenRecord>(PW_RESET_TOKENS_ASSET_ID);
+    const submittedHash = sha256Hex(resetToken);
+    const tokenEntry = existingTokens.find(
+      (t) => t.email === cleanEmail && t.tokenHash === submittedHash && t.expiresAt > now
+    );
+
+    if (!tokenEntry) {
+      return res.status(401).json({
+        error: 'This password reset verification has expired or is invalid. Please verify your details again.',
+      });
+    }
+
+    let matchedUser: User | undefined;
+    if (isCloudSqlConfigured()) {
+      const cred = await getUserCredentialsByEmailFromSql(cleanEmail);
+      if (cred) matchedUser = cred.user;
+    } else {
+      matchedUser = db.users.find((u) => u.email.toLowerCase() === cleanEmail);
+    }
+
+    if (!matchedUser || matchedUser.role === 'admin') {
+      return res.status(403).json({ error: 'Account cannot complete password recovery.' });
+    }
+
+    const hashed = hashAccessPassword(newPassword);
+    if (isCloudSqlConfigured()) {
+      await updateUserPasswordInSql(matchedUser.id, hashed);
+    } else {
+      const idx = db.users.findIndex((u) => u.id === matchedUser!.id);
+      if (idx >= 0) {
+        (db.users[idx] as User & { accessCode?: string }).accessCode = hashed;
+        (db.users[idx] as User).lastActive = new Date().toISOString();
+        saveDb(db);
+      }
+    }
+
+    // Consume used token and expired tokens
+    const remainingTokens = existingTokens.filter(
+      (t) => t.expiresAt > now && t.tokenHash !== submittedHash && t.email !== cleanEmail
+    );
+    await writeStoredJsonList(PW_RESET_TOKENS_ASSET_ID, 'pw_reset_tokens_index', remainingTokens);
+
+    syncMemorySessionsUserPatch(matchedUser.id, { hasCustomPassword: true });
+
+    return res.json({
+      success: true,
+      message: 'Your new password is saved! You can now sign in with your updated password.',
+    });
+  } catch (error: any) {
+    console.error('Forgot password completion failed:', error);
+    res.status(500).json({ error: error.message || 'Unable to save new password right now.' });
   }
 });
 
@@ -1774,6 +2040,7 @@ app.patch('/api/settings/nav-items', async (req: Request, res: Response) => {
 const VALID_ASSET_KINDS = new Set([
   'course_thumbnail',
   'recording_thumbnail',
+  'library_thumbnail',
   'event_poster',
   'hero_poster',
   'hero_image',
@@ -1788,6 +2055,7 @@ const VALID_DOC_KINDS = new Set([
   'assessment_attachment',
   'course_material',
   'student_submission',
+  'library_book',
 ]);
 const VALID_DOC_MIMES = new Set([
   'application/pdf',
@@ -1823,6 +2091,7 @@ app.post('/api/uploads/asset', async (req: Request, res: Response) => {
     if (
       kind === 'course_thumbnail' ||
       kind === 'recording_thumbnail' ||
+      kind === 'library_thumbnail' ||
       kind === 'event_poster'
     ) {
       if (!actor.isStaff && !actor.isAdmin) {
@@ -1832,10 +2101,24 @@ app.post('/api/uploads/asset', async (req: Request, res: Response) => {
       return res.status(403).json({ error: 'Administrator authorization required for platform media uploads.' });
     }
 
-    const mime = String(mimeType || '').toLowerCase();
+    const rawMime = String(mimeType || '').toLowerCase().trim();
+    const extLower = String(fileName || '').toLowerCase();
+    const inferredMime =
+      rawMime && rawMime !== 'application/octet-stream'
+        ? rawMime
+        : extLower.endsWith('.jpg') || extLower.endsWith('.jpeg')
+        ? 'image/jpeg'
+        : extLower.endsWith('.png')
+        ? 'image/png'
+        : extLower.endsWith('.webp')
+        ? 'image/webp'
+        : extLower.endsWith('.svg')
+        ? 'image/svg+xml'
+        : '';
+    const mime = inferredMime === 'image/jpg' ? 'image/jpeg' : inferredMime;
     const allowedMimes = kind === 'avatar' ? VALID_AVATAR_MIMES : VALID_IMAGE_MIMES;
     if (!allowedMimes.has(mime)) {
-      return res.status(400).json({ error: 'Unsupported image MIME type.' });
+      return res.status(400).json({ error: 'Unsupported image MIME type. Use JPG, PNG, WebP, or SVG.' });
     }
 
     const rawBase64 = String(dataBase64 || '').trim();
@@ -2067,9 +2350,64 @@ function streamMp4File(filePath: string, req: Request, res: Response, contentTyp
   }
 }
 
+function streamVideoBuffer(
+  buf: Buffer,
+  req: Request,
+  res: Response,
+  contentType = 'video/mp4'
+) {
+  const fileSize = buf.length;
+  const range = req.headers.range;
+
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Content-Disposition', 'inline');
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+
+  if (range) {
+    const parts = range.replace(/bytes=/, '').split('-');
+    const start = parseInt(parts[0], 10);
+    const end = parts[1] ? Math.min(parseInt(parts[1], 10), fileSize - 1) : fileSize - 1;
+    if (isNaN(start) || isNaN(end) || start < 0 || start >= fileSize || start > end) {
+      res.status(416).setHeader('Content-Range', `bytes */${fileSize}`);
+      return res.end();
+    }
+    const chunkSize = end - start + 1;
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+    res.setHeader('Content-Length', chunkSize);
+    return res.send(buf.subarray(start, end + 1));
+  }
+  res.status(200);
+  res.setHeader('Content-Length', fileSize);
+  return res.send(buf);
+}
+
+async function serveUploadedVideoAsset(
+  fid: string,
+  req: Request,
+  res: Response,
+  notFoundMsg: string
+) {
+  const resolved = resolveVideoDiskPath(fid);
+  if (resolved) {
+    return streamMp4File(resolved.diskPath, req, res, resolved.contentType);
+  }
+  if (isCloudSqlConfigured()) {
+    const sqlAsset = await getUploadedAssetFromSql(fid);
+    if (sqlAsset?.dataBase64) {
+      const buf = Buffer.from(sqlAsset.dataBase64, 'base64');
+      return streamVideoBuffer(buf, req, res, sqlAsset.mimeType || 'video/mp4');
+    }
+  }
+  return res.status(404).json({ error: notFoundMsg });
+}
+
 app.post(
   '/api/uploads/video',
-  express.raw({ type: ['video/mp4', 'video/webm', 'application/octet-stream'], limit: '500mb' }),
+  express.raw({ type: ['video/mp4', 'video/webm', 'video/x-m4v', 'application/octet-stream'], limit: '500mb' }),
   async (req: Request, res: Response) => {
     try {
       const actor = await requireStaffActor(req, res);
@@ -2080,7 +2418,8 @@ app.post(
         kind !== 'course_recording' &&
         kind !== 'course_teaser' &&
         kind !== 'hero_video' &&
-        kind !== 'live_recording'
+        kind !== 'live_recording' &&
+        kind !== 'library_recording'
       ) {
         return res.status(400).json({ error: 'Invalid video upload kind.' });
       }
@@ -2109,9 +2448,26 @@ app.post(
       const diskPath = path.join(UPLOADS_DIR, `${fileId}.${ext}`);
       await fs.promises.writeFile(diskPath, req.body);
 
+      if (IS_VERCEL && isCloudSqlConfigured() && req.body.length <= 15 * 1024 * 1024) {
+        try {
+          await createUploadedAssetInSql({
+            id: fileId,
+            kind,
+            mimeType: ext === 'webm' ? 'video/webm' : 'video/mp4',
+            fileName: `${fileId}.${ext}`,
+            sizeBytes: req.body.length,
+            dataBase64: req.body.toString('base64'),
+          });
+        } catch (sqlErr) {
+          console.warn('Video SQL backup warning:', sqlErr);
+        }
+      }
+
       const streamUrl =
         kind === 'hero_video'
           ? `/api/streams/hero/${fileId}`
+          : kind === 'library_recording'
+          ? `/api/streams/library/${fileId}`
           : kind === 'course_teaser'
           ? `/api/courses/${courseId}/recordings/${recId}/teaser-stream?fid=${fileId}`
           : `/api/courses/${courseId}/recordings/${recId}/stream?fid=${fileId}`;
@@ -2128,14 +2484,20 @@ app.post(
   }
 );
 
-app.get('/api/streams/hero/:fileId', (req: Request, res: Response) => {
+app.get('/api/streams/hero/:fileId', async (req: Request, res: Response) => {
   const fileId = req.params.fileId;
   if (!SAFE_ID_RE.test(fileId)) {
     return res.status(400).json({ error: 'Invalid hero video ID.' });
   }
-  const resolved = resolveVideoDiskPath(fileId);
-  if (!resolved) return res.status(404).json({ error: 'Hero video not found.' });
-  streamMp4File(resolved.diskPath, req, res, resolved.contentType);
+  await serveUploadedVideoAsset(fileId, req, res, 'Hero video not found.');
+});
+
+app.get('/api/streams/library/:fileId', async (req: Request, res: Response) => {
+  const fileId = req.params.fileId;
+  if (!SAFE_ID_RE.test(fileId)) {
+    return res.status(400).json({ error: 'Invalid library video ID.' });
+  }
+  await serveUploadedVideoAsset(fileId, req, res, 'Library recording not found.');
 });
 
 app.get('/api/streams/sample/:slug', (req: Request, res: Response) => {
@@ -2168,7 +2530,12 @@ app.get('/api/courses/:id/recordings/:recId/stream', async (req: Request, res: R
       return res.status(403).json({ error: 'Stream signature mismatch.' });
     }
 
-    if (!rec.isOrientation) {
+    if (rec.approvalStatus === 'pending') {
+      const actor = await resolveRequestActor(req);
+      if (!actor || (!actor.isAdmin && !actor.isStaff)) {
+        return res.status(403).json({ error: 'This recording is pending review by faculty or administration.' });
+      }
+    } else if (!rec.isOrientation) {
       const actor = await resolveRequestActor(req);
       if (!actor) {
         return res.status(403).json({ error: 'Sign in and enroll for free to stream private cohort lectures.' });
@@ -2183,11 +2550,7 @@ app.get('/api/courses/:id/recordings/:recId/stream', async (req: Request, res: R
       }
     }
 
-    const resolved = resolveVideoDiskPath(fid);
-    if (!resolved) {
-      return res.status(404).json({ error: 'Stream file not found on storage.' });
-    }
-    streamMp4File(resolved.diskPath, req, res, resolved.contentType);
+    await serveUploadedVideoAsset(fid, req, res, 'Stream file not found on storage.');
   } catch (error: any) {
     console.error('Protected stream error:', error);
     res.status(500).json({ error: error.message || 'Unable to stream protected recording.' });
@@ -2220,8 +2583,13 @@ app.get('/api/courses/:id/recordings/:recId/teaser-stream', async (req: Request,
       return res.status(403).json({ error: 'Teaser stream signature mismatch.' });
     }
 
-    // Enforce orientation-only public access even for teasers on locked class recordings
-    if (!rec.isOrientation) {
+    // Enforce pending review & orientation-only public access on locked class recordings
+    if (rec.approvalStatus === 'pending') {
+      const actor = await resolveRequestActor(req);
+      if (!actor || (!actor.isAdmin && !actor.isStaff)) {
+        return res.status(403).json({ error: 'This recording is pending review by faculty or administration.' });
+      }
+    } else if (!rec.isOrientation) {
       const actor = await resolveRequestActor(req);
       if (!actor) {
         return res.status(403).json({ error: 'Sign in and enroll for free to access class recordings.' });
@@ -2236,11 +2604,7 @@ app.get('/api/courses/:id/recordings/:recId/teaser-stream', async (req: Request,
       }
     }
 
-    const resolved = resolveVideoDiskPath(fid);
-    if (!resolved) {
-      return res.status(404).json({ error: 'Teaser video file not found.' });
-    }
-    streamMp4File(resolved.diskPath, req, res, resolved.contentType);
+    await serveUploadedVideoAsset(fid, req, res, 'Teaser video file not found.');
   } catch (error: any) {
     console.error('Teaser stream error:', error);
     res.status(500).json({ error: error.message || 'Unable to stream teaser video.' });
@@ -2268,6 +2632,11 @@ app.post('/api/courses/:id/recordings', async (req: Request, res: Response) => {
       duration,
       isOrientation,
       syncedFromZoomWebhook,
+      approvalStatus,
+      sourceMeetingTitle,
+      uploadedByRole,
+      meetingId,
+      mimeType,
       fileSize
     } = req.body;
 
@@ -2279,15 +2648,33 @@ app.post('/api/courses/:id/recordings', async (req: Request, res: Response) => {
     const cleanedPdfName = String(supplementaryPdfName || '').trim();
     const cleanedPdfStoragePath = String(supplementaryPdfStoragePath || '').trim();
 
-    if (!cleanedVideoUrl && !cleanedStoragePath && !cleanedTeaserUrl) {
-      return res.status(400).json({ error: 'An uploaded video file or valid videoUrl is required.' });
+    if (!cleanedVideoUrl && !cleanedStoragePath && !cleanedTeaserUrl && !cleanedTeaserStoragePath) {
+      return res.status(400).json({ error: 'An uploaded video file, teaser clip, or valid videoUrl is required.' });
     }
+
+    const safeRecId = id && SAFE_ID_RE.test(String(id)) ? String(id) : `rec-${Date.now()}`;
+    const resolvedMimeType = (
+      mimeType === 'video/webm' ||
+      cleanedVideoUrl.toLowerCase().includes('.webm') ||
+      cleanedStoragePath.toLowerCase().includes('.webm')
+    )
+      ? ('video/webm' as const)
+      : ('video/mp4' as const);
+    const resolvedApprovalStatus = approvalStatus === 'pending' ? ('pending' as const) : ('approved' as const);
+    const resolvedUploadedByRole =
+      uploadedByRole === 'teacher' ||
+      uploadedByRole === 'zoom_webhook' ||
+      uploadedByRole === 'live_session'
+        ? uploadedByRole
+        : actor.isAdmin
+        ? ('admin' as const)
+        : ('teacher' as const);
 
     if (isCloudSqlConfigured()) {
       const course = await getCourseByIdFromSql(req.params.id);
       if (!course) return res.status(404).json({ error: 'Course not found' });
       const newRec = {
-        id: id || `rec-${Date.now()}`,
+        id: safeRecId,
         title: title || `Lecture ${course.videoArchives.length + 1}`,
         videoUrl: cleanedVideoUrl,
         storagePath: cleanedStoragePath,
@@ -2298,13 +2685,17 @@ app.post('/api/courses/:id/recordings', async (req: Request, res: Response) => {
         supplementaryPdfUrl: cleanedPdfUrl || undefined,
         supplementaryPdfName: cleanedPdfName || undefined,
         supplementaryPdfStoragePath: cleanedPdfStoragePath || undefined,
-        mimeType: 'video/mp4' as const,
+        mimeType: resolvedMimeType,
         nonDownloadable: true,
         nonShareable: true,
         duration: duration || '45 min',
         recordedAt: new Date().toISOString(),
-        isOrientation: isOrientation ?? (course.videoArchives.length === 0),
+        isOrientation: resolvedApprovalStatus === 'pending' ? false : (isOrientation ?? (course.videoArchives.length === 0)),
         syncedFromZoomWebhook: Boolean(syncedFromZoomWebhook),
+        approvalStatus: resolvedApprovalStatus,
+        sourceMeetingTitle: sourceMeetingTitle ? String(sourceMeetingTitle).trim() : undefined,
+        uploadedByRole: resolvedUploadedByRole,
+        meetingId: meetingId ? String(meetingId).trim() : undefined,
         fileSize: fileSize || '180 MB',
       };
       await upsertRecordingInSql(course.id, newRec);
@@ -2314,7 +2705,7 @@ app.post('/api/courses/:id/recordings', async (req: Request, res: Response) => {
     const course = db.courses.find(c => c.id === req.params.id);
     if (!course) return res.status(404).json({ error: 'Course not found' });
     const newRec = {
-      id: id || `rec-${Date.now()}`,
+      id: safeRecId,
       title: title || `Lecture ${course.videoArchives.length + 1}`,
       videoUrl: cleanedVideoUrl,
       storagePath: cleanedStoragePath,
@@ -2325,13 +2716,17 @@ app.post('/api/courses/:id/recordings', async (req: Request, res: Response) => {
       supplementaryPdfUrl: cleanedPdfUrl || undefined,
       supplementaryPdfName: cleanedPdfName || undefined,
       supplementaryPdfStoragePath: cleanedPdfStoragePath || undefined,
-      mimeType: 'video/mp4' as const,
+      mimeType: resolvedMimeType,
       nonDownloadable: true,
       nonShareable: true,
       duration: duration || '45 min',
       recordedAt: new Date().toISOString(),
-      isOrientation: isOrientation ?? (course.videoArchives.length === 0),
+      isOrientation: resolvedApprovalStatus === 'pending' ? false : (isOrientation ?? (course.videoArchives.length === 0)),
       syncedFromZoomWebhook: Boolean(syncedFromZoomWebhook),
+      approvalStatus: resolvedApprovalStatus,
+      sourceMeetingTitle: sourceMeetingTitle ? String(sourceMeetingTitle).trim() : undefined,
+      uploadedByRole: resolvedUploadedByRole,
+      meetingId: meetingId ? String(meetingId).trim() : undefined,
       fileSize: fileSize || '180 MB',
     };
     course.videoArchives.push(newRec);
@@ -2359,6 +2754,9 @@ app.patch('/api/courses/:id/recordings/:recId', async (req: Request, res: Respon
       supplementaryPdfName,
       supplementaryPdfStoragePath,
       isOrientation,
+      approvalStatus,
+      sourceMeetingTitle,
+      mimeType,
       videoUrl,
       storagePath,
       fileSize
@@ -2376,6 +2774,13 @@ app.patch('/api/courses/:id/recordings/:recId', async (req: Request, res: Respon
         ? { supplementaryPdfStoragePath: String(supplementaryPdfStoragePath) }
         : {}),
       ...(isOrientation !== undefined ? { isOrientation: Boolean(isOrientation) } : {}),
+      ...(approvalStatus !== undefined
+        ? { approvalStatus: approvalStatus === 'pending' ? ('pending' as const) : ('approved' as const) }
+        : {}),
+      ...(sourceMeetingTitle !== undefined ? { sourceMeetingTitle: String(sourceMeetingTitle) } : {}),
+      ...(mimeType !== undefined
+        ? { mimeType: mimeType === 'video/webm' ? ('video/webm' as const) : ('video/mp4' as const) }
+        : {}),
       ...(videoUrl !== undefined ? { videoUrl: String(videoUrl) } : {}),
       ...(storagePath !== undefined ? { storagePath: String(storagePath) } : {}),
       ...(fileSize !== undefined ? { fileSize: String(fileSize) } : {}),
@@ -2420,6 +2825,7 @@ app.delete('/api/courses/:id/recordings/:recId', async (req: Request, res: Respo
       const rec = await getRawRecordingFromSql(course.id, req.params.recId);
       await deleteRecordingInSql(course.id, req.params.recId);
       await unlinkUploadedVideoIfLocal(rec?.videoUrl);
+      await unlinkUploadedVideoIfLocal(rec?.teaserUrl);
       return res.json({ success: true });
     }
 
@@ -2429,6 +2835,7 @@ app.delete('/api/courses/:id/recordings/:recId', async (req: Request, res: Respo
     course.videoArchives = course.videoArchives.filter(r => r.id !== req.params.recId);
     saveDb(db);
     await unlinkUploadedVideoIfLocal(rec?.videoUrl);
+    await unlinkUploadedVideoIfLocal(rec?.teaserUrl);
     res.json({ success: true });
   } catch (error: any) {
     console.error('Failed to delete recording:', error);
@@ -2440,16 +2847,19 @@ function sanitizeCourseForActor(
   course: Course,
   actor: { user: User; isAdmin: boolean; isStaff: boolean } | null
 ): Course {
+  const isStaffActor = Boolean(actor && (actor.isAdmin || actor.isStaff));
   const isAuthorizedForCourse = Boolean(
-    actor &&
-      (actor.isAdmin ||
-        actor.isStaff ||
-        course.enrolledStudentIds.includes(actor.user.id))
+    isStaffActor || (actor && course.enrolledStudentIds.includes(actor.user.id))
+  );
+
+  // Never expose pending Zoom / Live Sanctuary recordings to students or public visitors
+  const visibleArchives = (course.videoArchives || []).filter(
+    (rec) => isStaffActor || rec.approvalStatus !== 'pending'
   );
 
   return {
     ...course,
-    videoArchives: (course.videoArchives || []).map((rec) => {
+    videoArchives: visibleArchives.map((rec) => {
       const unlocked = Boolean(rec.isOrientation || isAuthorizedForCourse);
       if (unlocked) {
         return { ...rec, locked: false };
@@ -2462,16 +2872,34 @@ function sanitizeCourseForActor(
         videoUrl: '',
         thumbnailUrl: rec.thumbnailUrl,
         supplementaryPdfName: rec.supplementaryPdfName,
-        mimeType: 'video/mp4',
+        mimeType: rec.mimeType === 'video/webm' ? 'video/webm' : 'video/mp4',
         nonDownloadable: true,
         nonShareable: true,
         isOrientation: false,
         locked: true,
         syncedFromZoomWebhook: rec.syncedFromZoomWebhook,
+        approvalStatus: rec.approvalStatus || 'approved',
         fileSize: rec.fileSize,
       };
     }),
   };
+}
+
+function sanitizeStringArrayInput(val: unknown): string[] | undefined {
+  if (!Array.isArray(val)) return undefined;
+  return val.map((item) => String(item || '').trim()).filter(Boolean);
+}
+
+function sanitizeSafeZoomLink(val: unknown): string {
+  const trimmed = String(val || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    return trimmed;
+  } catch {
+    return '';
+  }
 }
 
 // Courses Management
@@ -2522,6 +2950,9 @@ app.post('/api/courses', async (req: Request, res: Response) => {
       status: courseData.status || 'Open for Enrollment',
       level: courseData.level || 'Beginner',
       thumbnail: courseData.thumbnail || 'fallback://course',
+      zoomLink:
+        sanitizeSafeZoomLink(courseData.zoomLink) ||
+        sanitizeSafeZoomLink(courseData.schedules?.[0]?.zoomJoinUrl),
       modules: courseData.modules || [],
       schedules: courseData.schedules || [],
       videoArchives: [],
@@ -2535,6 +2966,17 @@ app.post('/api/courses', async (req: Request, res: Response) => {
       maxSpots: Math.max(1, Number(courseData.maxSpots) || 50),
       durationLabel: String(courseData.durationLabel || '12 Weeks').trim(),
       enrollmentDeadlineUtc: String(courseData.enrollmentDeadlineUtc || '').trim(),
+      subtitle: typeof courseData.subtitle === 'string' ? courseData.subtitle.trim() : undefined,
+      extendedOverview: typeof courseData.extendedOverview === 'string' ? courseData.extendedOverview.trim() : undefined,
+      outcomes: sanitizeStringArrayInput(courseData.outcomes),
+      prerequisites: sanitizeStringArrayInput(courseData.prerequisites),
+      targetAudience: typeof courseData.targetAudience === 'string' ? courseData.targetAudience.trim() : undefined,
+      textbooksAndSources: sanitizeStringArrayInput(courseData.textbooksAndSources),
+      certificationPolicy: typeof courseData.certificationPolicy === 'string' ? courseData.certificationPolicy.trim() : undefined,
+      language: typeof courseData.language === 'string' ? courseData.language.trim() : undefined,
+      tuitionLabel: typeof courseData.tuitionLabel === 'string' ? courseData.tuitionLabel.trim() : undefined,
+      tuitionNote: typeof courseData.tuitionNote === 'string' ? courseData.tuitionNote.trim() : undefined,
+      scheduleSummary: typeof courseData.scheduleSummary === 'string' ? courseData.scheduleSummary.trim() : undefined,
     };
 
     if (isCloudSqlConfigured()) {
@@ -2568,6 +3010,18 @@ app.put('/api/courses/:id', async (req: Request, res: Response) => {
     }
     if (patch.totalLectures !== undefined) {
       patch.totalLectures = Math.max(1, Number(patch.totalLectures) || 12);
+    }
+    if (patch.outcomes !== undefined) {
+      patch.outcomes = sanitizeStringArrayInput(patch.outcomes) || [];
+    }
+    if (patch.prerequisites !== undefined) {
+      patch.prerequisites = sanitizeStringArrayInput(patch.prerequisites) || [];
+    }
+    if (patch.textbooksAndSources !== undefined) {
+      patch.textbooksAndSources = sanitizeStringArrayInput(patch.textbooksAndSources) || [];
+    }
+    if (patch.zoomLink !== undefined) {
+      patch.zoomLink = sanitizeSafeZoomLink(patch.zoomLink);
     }
 
     if (isCloudSqlConfigured()) {
@@ -3213,6 +3667,125 @@ app.delete('/api/instructors/:id/reviews/:reviewId', async (req: Request, res: R
   }
 });
 
+// ================= ACADEMIC LIBRARY & RESOURCES (PLAYLISTS, RECORDINGS, BOOKS) =================
+
+const LIBRARY_RESOURCES_ASSET_ID = 'dha_library_resources_index';
+
+app.get('/api/library', async (_req: Request, res: Response) => {
+  try {
+    const items = await readStoredJsonList<LibraryResource>(LIBRARY_RESOURCES_ASSET_ID);
+    const visible = items
+      .filter((item) => item.isPublished !== false)
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    res.json(visible);
+  } catch (error: any) {
+    console.error('Failed to load library resources:', error);
+    res.status(500).json({ error: error.message || 'Failed to load library resources.' });
+  }
+});
+
+app.post('/api/library', async (req: Request, res: Response) => {
+  try {
+    const actor = await requireStaffActor(req, res);
+    if (!actor) return;
+
+    const {
+      id,
+      title,
+      description,
+      resourceKind,
+      mediaUrl,
+      storagePath,
+      thumbnailUrl,
+      authorOrSpeaker,
+      category,
+      durationOrPages,
+      courseId,
+    } = req.body || {};
+
+    const cleanTitle = String(title || '').trim();
+    const cleanMediaUrl = String(mediaUrl || '').trim();
+    const cleanKind: LibraryResourceKind =
+      resourceKind === 'playlist' || resourceKind === 'book' ? resourceKind : 'recording';
+
+    if (!cleanTitle || cleanTitle.length > 200) {
+      return res.status(400).json({ error: 'Resource title is required (max 200 characters).' });
+    }
+    if (!cleanMediaUrl || cleanMediaUrl.length > 2048) {
+      return res.status(400).json({ error: 'A valid media, playlist, MP4, or book PDF URL is required.' });
+    }
+
+    const normalized = convertMediaUrlToEmbed(cleanMediaUrl, cleanKind);
+    const nowIso = new Date().toISOString();
+    const rawId = typeof id === 'string' && SAFE_ID_RE.test(id.trim()) ? id.trim() : `lib-${Date.now()}`;
+
+    const newItem: LibraryResource = {
+      id: rawId,
+      title: cleanTitle,
+      description: String(description || '').trim().slice(0, 3000),
+      resourceKind: cleanKind,
+      mediaUrl: normalized.mediaUrl,
+      embedUrl: normalized.embedUrl,
+      ...(typeof storagePath === 'string' && storagePath.trim()
+        ? { storagePath: storagePath.trim().slice(0, 512) }
+        : {}),
+      thumbnailUrl: String(thumbnailUrl || '').trim().slice(0, 2048) || 'fallback://course',
+      authorOrSpeaker:
+        String(authorOrSpeaker || '').trim().slice(0, 160) ||
+        `${actor.user.firstName} ${actor.user.lastName}`.trim() ||
+        'Deen Hijrah Faculty',
+      category: String(category || '').trim().slice(0, 120) || 'Islamic Scholarship',
+      durationOrPages: String(durationOrPages || '').trim().slice(0, 60) || '',
+      ...(typeof courseId === 'string' && courseId.trim()
+        ? { courseId: courseId.trim().slice(0, 128) }
+        : {}),
+      isPublished: true,
+      uploadedBy: actor.user.id || 'admin-mustaqeem',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const existingList = await readStoredJsonList<LibraryResource>(LIBRARY_RESOURCES_ASSET_ID);
+    const filtered = existingList.filter((item) => item.id !== newItem.id);
+    filtered.unshift(newItem);
+    await writeStoredJsonList(LIBRARY_RESOURCES_ASSET_ID, 'library_resources_index', filtered);
+
+    res.status(201).json(newItem);
+  } catch (error: any) {
+    console.error('Failed to publish library resource:', error);
+    res.status(500).json({ error: error.message || 'Failed to publish library resource.' });
+  }
+});
+
+app.delete('/api/library/:id', async (req: Request, res: Response) => {
+  try {
+    const actor = await requireStaffActor(req, res);
+    if (!actor) return;
+
+    const targetId = String(req.params.id || '').trim();
+    const existingList = await readStoredJsonList<LibraryResource>(LIBRARY_RESOURCES_ASSET_ID);
+    const target = existingList.find((item) => item.id === targetId);
+    if (!target) {
+      return res.status(404).json({ error: 'Library resource not found.' });
+    }
+
+    if (target.mediaUrl.startsWith('/api/streams/library/')) {
+      const fid = target.mediaUrl.split('/').pop() || '';
+      if (SAFE_ID_RE.test(fid)) {
+        await fs.promises.unlink(path.join(UPLOADS_DIR, `${fid}.mp4`)).catch(() => {});
+        await fs.promises.unlink(path.join(UPLOADS_DIR, `${fid}.webm`)).catch(() => {});
+      }
+    }
+
+    const remaining = existingList.filter((item) => item.id !== targetId);
+    await writeStoredJsonList(LIBRARY_RESOURCES_ASSET_ID, 'library_resources_index', remaining);
+    res.json({ success: true });
+  } catch (error: any) {
+    console.error('Failed to delete library resource:', error);
+    res.status(500).json({ error: error.message || 'Failed to delete library resource.' });
+  }
+});
+
 app.post('/api/courses/:id/enroll', async (req: Request, res: Response) => {
   try {
     let actor = await resolveRequestActor(req);
@@ -3221,6 +3794,16 @@ app.post('/api/courses/:id/enroll', async (req: Request, res: Response) => {
     const body = req.body || {};
     const requestedStudentId =
       typeof body.studentId === 'string' ? body.studentId.trim() : '';
+
+    const rawEnrollmentTz = typeof body.timezone === 'string' ? body.timezone.trim() : '';
+    const derivedCountryTz = resolveTimezoneForCountry(
+      typeof body.country === 'string' ? body.country : undefined,
+      typeof body.city === 'string' ? body.city : undefined
+    );
+    const resolvedEnrollmentTz =
+      rawEnrollmentTz && isValidTimezone(rawEnrollmentTz)
+        ? rawEnrollmentTz
+        : derivedCountryTz || undefined;
 
     // Support direct SeerahVerse structured enrollment intake for new students
     if (!actor) {
@@ -3249,6 +3832,7 @@ app.post('/api/courses/:id/enroll', async (req: Request, res: Response) => {
           lastName,
           gender: rawGender,
           email: rawEmail,
+          timezone: resolvedEnrollmentTz || null,
         });
       } else {
         let existing = db.users.find((u) => u.email.toLowerCase() === rawEmail);
@@ -3260,10 +3844,15 @@ app.post('/api/courses/:id/enroll', async (req: Request, res: Response) => {
             email: rawEmail,
             role: 'student',
             gender: rawGender,
+            timezone: resolvedEnrollmentTz,
             createdAt: new Date().toISOString(),
             lastActive: new Date().toISOString(),
           };
           db.users.push(existing);
+          saveDb(db);
+        } else if (resolvedEnrollmentTz && existing.timezone !== resolvedEnrollmentTz) {
+          existing.timezone = resolvedEnrollmentTz;
+          existing.lastActive = new Date().toISOString();
           saveDb(db);
         }
         studentUser = existing;
@@ -3281,8 +3870,37 @@ app.post('/api/courses/:id/enroll', async (req: Request, res: Response) => {
     const effectiveStudentId =
       actor.isAdmin && requestedStudentId ? requestedStudentId : actor.user.id;
 
+    // Persist student's country timezone preference even when already signed in
+    if (
+      resolvedEnrollmentTz &&
+      effectiveStudentId === actor.user.id &&
+      actor.user.timezone !== resolvedEnrollmentTz
+    ) {
+      try {
+        if (isCloudSqlConfigured()) {
+          const updatedSqlUser = await updateUserTimezoneInSql(actor.user.id, resolvedEnrollmentTz);
+          if (updatedSqlUser) {
+            actor = { ...actor, user: { ...actor.user, timezone: updatedSqlUser.timezone } };
+          } else {
+            actor = { ...actor, user: { ...actor.user, timezone: resolvedEnrollmentTz } };
+          }
+        } else {
+          const localU = db.users.find((u) => u.id === actor!.user.id);
+          if (localU) {
+            localU.timezone = resolvedEnrollmentTz;
+            localU.lastActive = new Date().toISOString();
+            saveDb(db);
+          }
+          actor = { ...actor, user: { ...actor.user, timezone: resolvedEnrollmentTz } };
+        }
+        syncMemorySessionsUserPatch(actor.user.id, { timezone: resolvedEnrollmentTz });
+      } catch (tzErr) {
+        console.warn('Non-blocking enrollment timezone sync warning:', tzErr);
+      }
+    }
+
     // Persist optional structured SeerahVerse enrollment intake metadata
-    if (body.fullName || body.phoneWhatsApp || body.country || body.preferredLanguage) {
+    if (body.fullName || body.phoneWhatsApp || body.country || body.preferredLanguage || resolvedEnrollmentTz) {
       const intakeId = `intake_${req.params.id}_${effectiveStudentId}`;
       await persistJsonIntakeRecord(intakeId, 'enrollment_intake', {
         courseId: req.params.id,
@@ -3294,6 +3912,7 @@ app.post('/api/courses/:id/enroll', async (req: Request, res: Response) => {
         gender: body.gender === 'female' ? 'female' : actor.user.gender,
         country: String(body.country || '').trim(),
         city: String(body.city || '').trim(),
+        timezone: resolvedEnrollmentTz || actor.user.timezone || '',
         educationBackground: String(body.educationBackground || '').trim(),
         preferredLanguage: String(body.preferredLanguage || 'English').trim(),
         motivation: String(body.motivation || '').trim(),
@@ -3332,7 +3951,8 @@ app.post('/api/courses/:id/enroll', async (req: Request, res: Response) => {
       return res.json({
         success: true,
         course: updated ? sanitizeCourseForActor(updated, actor) : updated,
-        ...(issuedSessionToken ? { user: actor.user, sessionToken: issuedSessionToken } : {}),
+        user: actor.user,
+        ...(issuedSessionToken ? { sessionToken: issuedSessionToken } : {}),
       });
     }
 
@@ -3368,7 +3988,8 @@ app.post('/api/courses/:id/enroll', async (req: Request, res: Response) => {
     res.json({
       success: true,
       course: sanitizeCourseForActor(course, actor),
-      ...(issuedSessionToken ? { user: actor.user, sessionToken: issuedSessionToken } : {}),
+      user: actor.user,
+      ...(issuedSessionToken ? { sessionToken: issuedSessionToken } : {}),
     });
   } catch (error: any) {
     console.error('Failed to enroll student:', error);
@@ -3630,120 +4251,520 @@ app.post('/api/courses/seed-sample', async (req: Request, res: Response) => {
   }
 });
 
-// Live Zoom & Built-In Classroom Automation + Webhook Integration
-app.post('/api/zoom/create-meeting', async (req: Request, res: Response) => {
+function buildMeetingCredentials(input?: {
+  joinUrl?: string;
+  meetingId?: string;
+  passcode?: string;
+}): {
+  meetingId: string;
+  passcode: string;
+  joinUrl: string;
+  hostStartUrl: string;
+} {
+  const customJoin = String(input?.joinUrl || '').trim();
+  const customId = String(input?.meetingId || '').trim();
+  const customPass = String(input?.passcode || '').trim();
+
+  if (customJoin && /^(https?:\/\/|\/)/i.test(customJoin)) {
+    const idFromUrl = customJoin.match(/\/j\/(\d+)/)?.[1];
+    const cleanId =
+      customId ||
+      (idFromUrl
+        ? `${idFromUrl.slice(0, 3)} ${idFromUrl.slice(3, 7)} ${idFromUrl.slice(7)}`.trim()
+        : 'Zoom Synced');
+    return {
+      meetingId: cleanId,
+      passcode: customPass || 'Required',
+      joinUrl: customJoin,
+      hostStartUrl: customJoin,
+    };
+  }
+
+  if (customId) {
+    const digits = customId.replace(/\D/g, '');
+    const formattedId =
+      digits.length >= 9
+        ? `${digits.slice(0, 3)} ${digits.slice(3, 7)} ${digits.slice(7, 11)}`.trim()
+        : customId;
+    const zoomUrl = digits
+      ? `https://zoom.us/j/${digits}${customPass ? `?pwd=${encodeURIComponent(customPass)}` : ''}`
+      : `/?tab=classroom&room=${encodeURIComponent(customId)}${customPass ? `&pwd=${encodeURIComponent(customPass)}` : ''}`;
+    return {
+      meetingId: formattedId,
+      passcode: customPass || '',
+      joinUrl: zoomUrl,
+      hostStartUrl: zoomUrl,
+    };
+  }
+
+  const rawCode = `${Math.floor(100 + Math.random() * 900)}${Math.floor(
+    1000 + Math.random() * 9000
+  )}${Math.floor(1000 + Math.random() * 9000)}`;
+  const meetingId = `${rawCode.slice(0, 3)} ${rawCode.slice(3, 7)} ${rawCode.slice(7, 11)}`;
+  const passcode = customPass || `${Math.floor(100000 + Math.random() * 900000)}`;
+  return {
+    meetingId,
+    passcode,
+    joinUrl: `/?tab=classroom&room=${rawCode}&pwd=${passcode}`,
+    hostStartUrl: `/?tab=classroom&room=${rawCode}&host=1`,
+  };
+}
+
+async function syncLiveStateAcrossEventsAndSchedules(params: {
+  courseId?: string;
+  scheduleId?: string;
+  eventId?: string;
+  meetingId?: string;
+  isLiveNow: boolean;
+  recordingStatus?: 'idle' | 'recording' | 'processing' | 'synced';
+}): Promise<void> {
+  const cleanMeetingId = String(params.meetingId || '').trim();
+  const cleanEventId = String(params.eventId || '').trim();
+  const cleanCourseId = String(params.courseId || '').trim();
+  const cleanScheduleId = String(params.scheduleId || '').trim();
+
+  if (isCloudSqlConfigured()) {
+    const allEvents = await listEventsFromSql();
+    for (const ev of allEvents) {
+      const matches =
+        (cleanEventId && ev.id === cleanEventId) ||
+        (cleanMeetingId && ev.meetingId === cleanMeetingId) ||
+        (cleanScheduleId && ev.id === `ev-sch-${cleanScheduleId}`);
+      if (matches) {
+        await updateEventInSql(ev.id, { isLiveNow: params.isLiveNow }).catch(() => {});
+      }
+    }
+    const allCourses = await listCoursesFromSql();
+    for (const c of allCourses) {
+      if (cleanCourseId && c.id !== cleanCourseId && !cleanMeetingId) continue;
+      let changed = false;
+      const nextSchedules = (c.schedules || []).map((s) => {
+        const matches =
+          (cleanScheduleId && s.id === cleanScheduleId) ||
+          (cleanMeetingId && s.zoomMeetingId === cleanMeetingId);
+        if (matches) {
+          changed = true;
+          return {
+            ...s,
+            isLiveNow: params.isLiveNow,
+            ...(params.recordingStatus ? { recordingStatus: params.recordingStatus } : {}),
+          };
+        }
+        return s;
+      });
+      if (changed) {
+        await updateCourseInSql(c.id, { schedules: nextSchedules }).catch(() => {});
+      }
+    }
+    return;
+  }
+
+  let dbChanged = false;
+  for (const ev of db.calendarEvents) {
+    const matches =
+      (cleanEventId && ev.id === cleanEventId) ||
+      (cleanMeetingId && ev.meetingId === cleanMeetingId) ||
+      (cleanScheduleId && ev.id === `ev-sch-${cleanScheduleId}`);
+    if (matches) {
+      ev.isLiveNow = params.isLiveNow;
+      dbChanged = true;
+    }
+  }
+  for (const c of db.courses) {
+    if (cleanCourseId && c.id !== cleanCourseId && !cleanMeetingId) continue;
+    for (const s of c.schedules) {
+      const matches =
+        (cleanScheduleId && s.id === cleanScheduleId) ||
+        (cleanMeetingId && s.zoomMeetingId === cleanMeetingId);
+      if (matches) {
+        s.isLiveNow = params.isLiveNow;
+        if (params.recordingStatus) {
+          s.recordingStatus = params.recordingStatus;
+        }
+        dbChanged = true;
+      }
+    }
+  }
+  if (dbChanged) saveDb(db);
+}
+
+// Edit/Sync an existing course schedule's American class time & Zoom link
+app.patch('/api/courses/:id/schedules/:scheduleId', async (req: Request, res: Response) => {
   try {
     const actor = await requireStaffActor(req, res);
     if (!actor) return;
 
-    const { topic, courseId, startTimeUtc, dateStr, dayOfWeek, instructorId, instructorName } = req.body;
-    const rawCode = `${Math.floor(100 + Math.random() * 900)}${Math.floor(1000 + Math.random() * 9000)}${Math.floor(1000 + Math.random() * 9000)}`;
-    const meetingId = `${rawCode.slice(0, 3)} ${rawCode.slice(3, 7)} ${rawCode.slice(7, 11)}`;
-    const passcode = `${Math.floor(100000 + Math.random() * 900000)}`;
-    const joinUrl = `/?tab=classroom&room=${rawCode}&pwd=${passcode}`;
-    const startUrl = `/?tab=classroom&room=${rawCode}&host=1`;
+    const courseId = String(req.params.id || '').trim();
+    const scheduleId = String(req.params.scheduleId || '').trim();
+    const body = req.body || {};
 
-    const resolvedInstructorId = instructorId || actor.user.id;
-    const resolvedInstructorName =
-      instructorName || `${actor.user.firstName} ${actor.user.lastName}`;
-    const resolvedIso = startTimeUtc || new Date().toISOString();
-    const derivedDay =
-      dayOfWeek ||
-      new Date(resolvedIso).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' });
-
-    const newSchedule = {
-      id: `sch-${Date.now()}`,
-      title: topic || 'Live Academic Session',
-      dateStr: dateStr || resolvedIso.slice(0, 10),
-      dayOfWeek: derivedDay,
-      timeUtc: resolvedIso,
-      durationMinutes: 90,
-      instructorId: resolvedInstructorId,
-      instructorName: resolvedInstructorName,
-      zoomMeetingId: meetingId,
-      zoomPasscode: passcode,
-      zoomJoinUrl: joinUrl,
-      zoomStartUrl: startUrl,
-      isLiveNow: true,
-      recordingStatus: 'recording' as const,
-    };
-
-    if (courseId) {
-      if (isCloudSqlConfigured()) {
-        const course = await getCourseByIdFromSql(courseId);
-        if (course) {
-          await updateCourseInSql(course.id, {
-            schedules: [...(course.schedules || []), newSchedule],
-          });
-        }
-      } else {
-        const course = db.courses.find(c => c.id === courseId);
-        if (course) {
-          course.schedules.push(newSchedule);
-          saveDb(db);
-        }
-      }
+    const targetCourse = isCloudSqlConfigured()
+      ? await getCourseByIdFromSql(courseId)
+      : db.courses.find((c) => c.id === courseId);
+    if (!targetCourse) {
+      return res.status(404).json({ error: 'Course not found.' });
     }
 
-    res.json({
-      meetingId,
-      passcode,
-      joinUrl,
-      startUrl,
-      schedule: newSchedule,
-      autoRecording: 'cloud',
-      message: 'Live classroom link & host room provisioned with recording ready.',
+    const existingSchedule = (targetCourse.schedules || []).find((s) => s.id === scheduleId);
+    if (!existingSchedule) {
+      return res.status(404).json({ error: 'Schedule slot not found.' });
+    }
+
+    const nextSourceTz =
+      typeof body.sourceTimezone === 'string' && isValidTimezone(body.sourceTimezone)
+        ? body.sourceTimezone.trim()
+        : existingSchedule.sourceTimezone || DEFAULT_AMERICAN_TIMEZONE;
+    const nextSourceTime =
+      typeof body.sourceTime === 'string' && /^\d{1,2}:\d{2}/.test(body.sourceTime.trim())
+        ? body.sourceTime.trim().slice(0, 5)
+        : existingSchedule.sourceTime;
+    const nextDateStr =
+      typeof body.dateStr === 'string' ? body.dateStr.trim() : existingSchedule.dateStr;
+    const nextDayOfWeek =
+      typeof body.dayOfWeek === 'string' && body.dayOfWeek.trim()
+        ? body.dayOfWeek.trim()
+        : existingSchedule.dayOfWeek;
+
+    let nextTimeUtc =
+      typeof body.timeUtc === 'string' && body.timeUtc.trim()
+        ? body.timeUtc.trim()
+        : existingSchedule.timeUtc;
+
+    if (nextSourceTime) {
+      const anchorDate =
+        nextDateStr && /^\d{4}-\d{2}-\d{2}$/.test(nextDateStr)
+          ? nextDateStr
+          : new Date().toISOString().slice(0, 10);
+      nextTimeUtc = zonedDateTimeToUtcIso(anchorDate, nextSourceTime, nextSourceTz);
+    }
+
+    const credsProvided =
+      body.zoomJoinUrl !== undefined ||
+      body.joinUrl !== undefined ||
+      body.zoomMeetingId !== undefined ||
+      body.meetingId !== undefined ||
+      body.zoomPasscode !== undefined ||
+      body.passcode !== undefined;
+
+    const creds = credsProvided
+      ? buildMeetingCredentials({
+          joinUrl: body.zoomJoinUrl ?? body.joinUrl ?? existingSchedule.zoomJoinUrl,
+          meetingId: body.zoomMeetingId ?? body.meetingId ?? existingSchedule.zoomMeetingId,
+          passcode: body.zoomPasscode ?? body.passcode ?? existingSchedule.zoomPasscode,
+        })
+      : {
+          meetingId: existingSchedule.zoomMeetingId,
+          passcode: existingSchedule.zoomPasscode,
+          joinUrl: existingSchedule.zoomJoinUrl,
+          hostStartUrl: existingSchedule.zoomStartUrl,
+        };
+
+    const updatedSchedule = {
+      ...existingSchedule,
+      ...(typeof body.title === 'string' && body.title.trim() ? { title: body.title.trim() } : {}),
+      dateStr: nextDateStr,
+      dayOfWeek: nextDayOfWeek,
+      timeUtc: nextTimeUtc,
+      sourceTimezone: nextSourceTz,
+      sourceTime: nextSourceTime,
+      durationMinutes: Math.max(
+        15,
+        Number(body.durationMinutes ?? existingSchedule.durationMinutes) || 90
+      ),
+      zoomMeetingId: creds.meetingId,
+      zoomPasscode: creds.passcode,
+      zoomJoinUrl: creds.joinUrl,
+      zoomStartUrl: creds.hostStartUrl,
+      ...(typeof body.isLiveNow === 'boolean' ? { isLiveNow: body.isLiveNow } : {}),
+    };
+
+    const nextSchedules = (targetCourse.schedules || []).map((s) =>
+      s.id === scheduleId ? updatedSchedule : s
+    );
+
+    const startMs = Date.parse(updatedSchedule.timeUtc);
+    const nextEndUtc = !Number.isNaN(startMs)
+      ? new Date(startMs + (updatedSchedule.durationMinutes || 90) * 60_000).toISOString()
+      : undefined;
+
+    const syncedZoomLink =
+      body.zoomJoinUrl !== undefined || body.joinUrl !== undefined
+        ? sanitizeSafeZoomLink(creds.joinUrl)
+        : undefined;
+
+    if (isCloudSqlConfigured()) {
+      await updateCourseInSql(targetCourse.id, {
+        schedules: nextSchedules,
+        ...(syncedZoomLink !== undefined ? { zoomLink: syncedZoomLink } : {}),
+      });
+      const events = await listEventsFromSql();
+      for (const ev of events) {
+        if (
+          ev.meetingId === existingSchedule.zoomMeetingId ||
+          ev.id === `ev-sch-${scheduleId}` ||
+          (body.eventId && ev.id === body.eventId)
+        ) {
+          await updateEventInSql(ev.id, {
+            title: updatedSchedule.title,
+            dateStr: updatedSchedule.dateStr,
+            dayOfWeek: updatedSchedule.dayOfWeek,
+            startUtc: updatedSchedule.timeUtc,
+            ...(nextEndUtc ? { endUtc: nextEndUtc } : {}),
+            timeUtc: updatedSchedule.sourceTime || updatedSchedule.timeUtc,
+            sourceTimezone: updatedSchedule.sourceTimezone,
+            sourceTime: updatedSchedule.sourceTime,
+            durationMinutes: updatedSchedule.durationMinutes,
+            meetingId: updatedSchedule.zoomMeetingId,
+            meetingPasscode: updatedSchedule.zoomPasscode,
+            joinUrl: updatedSchedule.zoomJoinUrl,
+            hostStartUrl: updatedSchedule.zoomStartUrl,
+            isLiveNow: updatedSchedule.isLiveNow,
+          }).catch(() => {});
+        }
+      }
+      const freshCourse = await getCourseByIdFromSql(targetCourse.id);
+      return res.json({
+        success: true,
+        schedule: updatedSchedule,
+        course: freshCourse ? sanitizeCourseForActor(freshCourse, actor) : freshCourse,
+      });
+    }
+
+    targetCourse.schedules = nextSchedules;
+    if (syncedZoomLink !== undefined) {
+      targetCourse.zoomLink = syncedZoomLink;
+    }
+    for (const ev of db.calendarEvents) {
+      if (
+        ev.meetingId === existingSchedule.zoomMeetingId ||
+        ev.id === `ev-sch-${scheduleId}` ||
+        (body.eventId && ev.id === body.eventId)
+      ) {
+        ev.title = updatedSchedule.title;
+        ev.dateStr = updatedSchedule.dateStr;
+        ev.dayOfWeek = updatedSchedule.dayOfWeek;
+        ev.startUtc = updatedSchedule.timeUtc;
+        if (nextEndUtc) ev.endUtc = nextEndUtc;
+        ev.timeUtc = updatedSchedule.sourceTime || updatedSchedule.timeUtc;
+        ev.sourceTimezone = updatedSchedule.sourceTimezone;
+        ev.sourceTime = updatedSchedule.sourceTime;
+        ev.durationMinutes = updatedSchedule.durationMinutes;
+        ev.meetingId = updatedSchedule.zoomMeetingId;
+        ev.meetingPasscode = updatedSchedule.zoomPasscode;
+        ev.joinUrl = updatedSchedule.zoomJoinUrl;
+        ev.hostStartUrl = updatedSchedule.zoomStartUrl;
+        ev.isLiveNow = updatedSchedule.isLiveNow;
+      }
+    }
+    saveDb(db);
+    return res.json({
+      success: true,
+      schedule: updatedSchedule,
+      course: sanitizeCourseForActor(targetCourse, actor),
     });
   } catch (error: any) {
-    console.error('Create meeting error:', error);
-    res.status(500).json({ error: error.message || 'Failed to provision live meeting' });
+    console.error('Schedule sync update error:', error);
+    res.status(500).json({ error: error.message || 'Failed to update schedule & Zoom sync.' });
   }
 });
 
-app.post('/api/zoom/start-meeting', async (req: Request, res: Response) => {
+// Add a new Class Meeting & Zoom Link slot to an existing course
+app.post('/api/courses/:id/schedules', async (req: Request, res: Response) => {
   try {
     const actor = await requireStaffActor(req, res);
     if (!actor) return;
 
-    const { courseId, scheduleId, eventId } = req.body;
+    const courseId = String(req.params.id || '').trim();
+    const body = req.body || {};
+
+    const targetCourse = isCloudSqlConfigured()
+      ? await getCourseByIdFromSql(courseId)
+      : db.courses.find((c) => c.id === courseId);
+    if (!targetCourse) {
+      return res.status(404).json({ error: 'Course not found.' });
+    }
+
+    const nextSourceTz =
+      typeof body.sourceTimezone === 'string' && isValidTimezone(body.sourceTimezone)
+        ? body.sourceTimezone.trim()
+        : DEFAULT_AMERICAN_TIMEZONE;
+    const nextSourceTime =
+      typeof body.sourceTime === 'string' && /^\d{1,2}:\d{2}/.test(body.sourceTime.trim())
+        ? body.sourceTime.trim().slice(0, 5)
+        : '18:00';
+    const nextDateStr =
+      typeof body.dateStr === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.dateStr.trim())
+        ? body.dateStr.trim()
+        : '';
+    const anchorDate = nextDateStr || new Date().toISOString().slice(0, 10);
+
+    let nextTimeUtc =
+      typeof body.timeUtc === 'string' && body.timeUtc.includes('T')
+        ? body.timeUtc.trim()
+        : zonedDateTimeToUtcIso(anchorDate, nextSourceTime, nextSourceTz);
+
+    if (nextSourceTime) {
+      nextTimeUtc = zonedDateTimeToUtcIso(anchorDate, nextSourceTime, nextSourceTz);
+    }
+
+    const derivedDay =
+      (typeof body.dayOfWeek === 'string' && body.dayOfWeek.trim()) ||
+      new Date(nextTimeUtc).toLocaleDateString('en-US', {
+        weekday: 'long',
+        timeZone: nextSourceTz,
+      });
+
+    const creds = buildMeetingCredentials({
+      joinUrl: body.zoomJoinUrl ?? body.joinUrl,
+      meetingId: body.zoomMeetingId ?? body.meetingId,
+      passcode: body.zoomPasscode ?? body.passcode,
+    });
+
+    const newSchedule = {
+      id: `sch-${Date.now()}`,
+      title:
+        typeof body.title === 'string' && body.title.trim()
+          ? body.title.trim()
+          : `${targetCourse.title} — Live Class Meeting`,
+      ...(nextDateStr ? { dateStr: nextDateStr } : {}),
+      dayOfWeek: derivedDay,
+      timeUtc: nextTimeUtc,
+      sourceTimezone: nextSourceTz,
+      sourceTime: nextSourceTime,
+      durationMinutes: Math.max(15, Number(body.durationMinutes) || 90),
+      instructorId:
+        typeof body.instructorId === 'string' && body.instructorId.trim()
+          ? body.instructorId.trim()
+          : targetCourse.instructorId || actor.user.id,
+      instructorName:
+        typeof body.instructorName === 'string' && body.instructorName.trim()
+          ? body.instructorName.trim()
+          : targetCourse.instructorName || `${actor.user.firstName} ${actor.user.lastName}`,
+      zoomMeetingId: creds.meetingId,
+      zoomPasscode: creds.passcode,
+      zoomJoinUrl: creds.joinUrl,
+      zoomStartUrl: creds.hostStartUrl,
+      isLiveNow: Boolean(body.isLiveNow ?? false),
+      recordingStatus: 'idle' as const,
+    };
+
+    const nextSchedules = [...(targetCourse.schedules || []), newSchedule];
+    const addedZoomLink = sanitizeSafeZoomLink(body.zoomJoinUrl ?? body.joinUrl);
+
+    if (isCloudSqlConfigured()) {
+      await updateCourseInSql(targetCourse.id, {
+        schedules: nextSchedules,
+        ...(addedZoomLink ? { zoomLink: addedZoomLink } : {}),
+      });
+      const freshCourse = await getCourseByIdFromSql(targetCourse.id);
+      return res.status(201).json({
+        success: true,
+        schedule: newSchedule,
+        course: freshCourse ? sanitizeCourseForActor(freshCourse, actor) : freshCourse,
+      });
+    }
+
+    targetCourse.schedules = nextSchedules;
+    if (addedZoomLink) {
+      targetCourse.zoomLink = addedZoomLink;
+    }
+    saveDb(db);
+    return res.status(201).json({
+      success: true,
+      schedule: newSchedule,
+      course: sanitizeCourseForActor(targetCourse, actor),
+    });
+  } catch (error: any) {
+    console.error('Add course schedule error:', error);
+    res.status(500).json({ error: error.message || 'Failed to add class meeting to course.' });
+  }
+});
+
+// Delete a Class Meeting schedule slot from a course
+app.delete('/api/courses/:id/schedules/:scheduleId', async (req: Request, res: Response) => {
+  try {
+    const actor = await requireStaffActor(req, res);
+    if (!actor) return;
+
+    const courseId = String(req.params.id || '').trim();
+    const scheduleId = String(req.params.scheduleId || '').trim();
+
+    const targetCourse = isCloudSqlConfigured()
+      ? await getCourseByIdFromSql(courseId)
+      : db.courses.find((c) => c.id === courseId);
+    if (!targetCourse) {
+      return res.status(404).json({ error: 'Course not found.' });
+    }
+
+    const nextSchedules = (targetCourse.schedules || []).filter((s) => s.id !== scheduleId);
+
+    if (isCloudSqlConfigured()) {
+      await updateCourseInSql(targetCourse.id, { schedules: nextSchedules });
+      const freshCourse = await getCourseByIdFromSql(targetCourse.id);
+      return res.json({
+        success: true,
+        course: freshCourse ? sanitizeCourseForActor(freshCourse, actor) : freshCourse,
+      });
+    }
+
+    targetCourse.schedules = nextSchedules;
+    saveDb(db);
+    return res.json({
+      success: true,
+      course: sanitizeCourseForActor(targetCourse, actor),
+    });
+  } catch (error: any) {
+    console.error('Delete course schedule error:', error);
+    res.status(500).json({ error: error.message || 'Failed to remove class meeting slot.' });
+  }
+});
+
+app.post('/api/meetings/start', async (req: Request, res: Response) => {
+  try {
+    const actor = await requireStaffActor(req, res);
+    if (!actor) return;
+
+    const { courseId, scheduleId, eventId, meetingId } = req.body || {};
     let matchedSchedule: any = null;
+    let resolvedMeetingId = String(meetingId || '').trim();
 
     if (courseId && scheduleId) {
       if (isCloudSqlConfigured()) {
         const course = await getCourseByIdFromSql(courseId);
         if (course) {
-          const updatedSchedules = course.schedules.map(s => {
-            if (s.id === scheduleId) {
-              matchedSchedule = { ...s, isLiveNow: true, recordingStatus: 'recording' as const };
-              return matchedSchedule;
-            }
-            return s;
-          });
-          await updateCourseInSql(course.id, { schedules: updatedSchedules });
+          const found = course.schedules.find(s => s.id === scheduleId);
+          if (found) {
+            matchedSchedule = { ...found, isLiveNow: true, recordingStatus: 'recording' as const };
+            resolvedMeetingId = resolvedMeetingId || found.zoomMeetingId;
+          }
         }
       } else {
         const course = db.courses.find(c => c.id === courseId);
-        const schedule = course?.schedules.find(s => s.id === scheduleId);
-        if (schedule) {
-          schedule.isLiveNow = true;
-          schedule.recordingStatus = 'recording';
-          matchedSchedule = schedule;
-          saveDb(db);
+        const found = course?.schedules.find(s => s.id === scheduleId);
+        if (found) {
+          matchedSchedule = { ...found, isLiveNow: true, recordingStatus: 'recording' as const };
+          resolvedMeetingId = resolvedMeetingId || found.zoomMeetingId;
         }
       }
     }
 
-    if (eventId) {
+    if (eventId && !resolvedMeetingId) {
       if (isCloudSqlConfigured()) {
-        await updateEventInSql(eventId, { isLiveNow: true });
+        const evs = await listEventsFromSql();
+        resolvedMeetingId = evs.find(e => e.id === eventId)?.meetingId || '';
       } else {
-        const ev = db.calendarEvents.find(e => e.id === eventId);
-        if (ev) {
-          ev.isLiveNow = true;
-          saveDb(db);
-        }
+        resolvedMeetingId = db.calendarEvents.find(e => e.id === eventId)?.meetingId || '';
       }
     }
+
+    await syncLiveStateAcrossEventsAndSchedules({
+      courseId,
+      scheduleId,
+      eventId,
+      meetingId: resolvedMeetingId,
+      isLiveNow: true,
+      recordingStatus: 'recording',
+    });
 
     return res.json({ success: true, schedule: matchedSchedule });
   } catch (error: any) {
@@ -3757,108 +4778,40 @@ app.post('/api/meetings/end', async (req: Request, res: Response) => {
     const actor = await requireStaffActor(req, res);
     if (!actor) return;
 
-    const { courseId, scheduleId, eventId } = req.body || {};
+    const { courseId, scheduleId, eventId, meetingId } = req.body || {};
+    let resolvedMeetingId = String(meetingId || '').trim();
 
-    if (courseId && scheduleId) {
+    if (!resolvedMeetingId && courseId && scheduleId) {
       if (isCloudSqlConfigured()) {
         const course = await getCourseByIdFromSql(courseId);
-        if (course) {
-          const updatedSchedules = course.schedules.map(s =>
-            s.id === scheduleId ? { ...s, isLiveNow: false, recordingStatus: 'synced' as const } : s
-          );
-          await updateCourseInSql(course.id, { schedules: updatedSchedules });
-        }
+        resolvedMeetingId = course?.schedules.find(s => s.id === scheduleId)?.zoomMeetingId || '';
       } else {
         const course = db.courses.find(c => c.id === courseId);
-        const schedule = course?.schedules.find(s => s.id === scheduleId);
-        if (schedule) {
-          schedule.isLiveNow = false;
-          schedule.recordingStatus = 'synced';
-          saveDb(db);
-        }
+        resolvedMeetingId = course?.schedules.find(s => s.id === scheduleId)?.zoomMeetingId || '';
+      }
+    }
+    if (!resolvedMeetingId && eventId) {
+      if (isCloudSqlConfigured()) {
+        const evs = await listEventsFromSql();
+        resolvedMeetingId = evs.find(e => e.id === eventId)?.meetingId || '';
+      } else {
+        resolvedMeetingId = db.calendarEvents.find(e => e.id === eventId)?.meetingId || '';
       }
     }
 
-    if (eventId) {
-      if (isCloudSqlConfigured()) {
-        await updateEventInSql(eventId, { isLiveNow: false });
-      } else {
-        const ev = db.calendarEvents.find(e => e.id === eventId);
-        if (ev) {
-          ev.isLiveNow = false;
-          saveDb(db);
-        }
-      }
-    }
+    await syncLiveStateAcrossEventsAndSchedules({
+      courseId,
+      scheduleId,
+      eventId,
+      meetingId: resolvedMeetingId,
+      isLiveNow: false,
+      recordingStatus: 'synced',
+    });
 
     res.json({ success: true });
   } catch (error: any) {
     console.error('End meeting error:', error);
     res.status(500).json({ error: error.message || 'Failed to end live meeting' });
-  }
-});
-
-// Automated Zoom Cloud Archive Hook (`MEETING_RECORDING_COMPLETED`)
-app.post('/api/zoom/webhook/recording-completed', async (req: Request, res: Response) => {
-  try {
-    const actor = await requireStaffActor(req, res);
-    if (!actor) return;
-
-    const { courseId, meetingId, downloadUrl, duration, topic } = req.body;
-    const newArchive = {
-      id: `archive-${Date.now()}`,
-      title: topic || `Live Class Archive (${new Date().toLocaleDateString()})`,
-      duration: duration || '1 hr 12 min',
-      recordedAt: new Date().toISOString(),
-      videoUrl: downloadUrl || '/api/streams/sample/zoom-archive',
-      mimeType: 'video/mp4' as const,
-      nonDownloadable: true,
-      nonShareable: true,
-      isOrientation: false,
-      syncedFromZoomWebhook: true,
-      fileSize: `${Math.floor(250 + Math.random() * 300)} MB`
-    };
-
-    if (isCloudSqlConfigured()) {
-      const allCourses = await listCoursesFromSql();
-      const course = allCourses.find(c => c.id === courseId) || allCourses[0];
-      if (!course) return res.status(404).json({ error: 'No course found for webhook archive.' });
-
-      await upsertRecordingInSql(course.id, newArchive);
-      if (meetingId) {
-        const updatedSchedules = course.schedules.map(s =>
-          s.zoomMeetingId === meetingId
-            ? { ...s, recordingStatus: 'synced' as const, isLiveNow: false }
-            : s
-        );
-        await updateCourseInSql(course.id, { schedules: updatedSchedules });
-      }
-      return res.json({
-        success: true,
-        message: 'Automated Cloud Archive Hook triggered. Video added to course video archive.',
-        archive: newArchive
-      });
-    }
-
-    const course = db.courses.find(c => c.id === courseId) || db.courses[0];
-    if (!course) return res.status(404).json({ error: 'No course found for webhook archive.' });
-
-    course.videoArchives.unshift(newArchive);
-    const schedule = course.schedules.find(s => s.zoomMeetingId === meetingId);
-    if (schedule) {
-      schedule.recordingStatus = 'synced';
-      schedule.isLiveNow = false;
-    }
-
-    saveDb(db);
-    res.json({
-      success: true,
-      message: 'Automated Cloud Archive Hook triggered. Video added to course video archive.',
-      archive: newArchive
-    });
-  } catch (error: any) {
-    console.error('Zoom webhook error:', error);
-    res.status(500).json({ error: error.message || 'Failed to sync recording webhook' });
   }
 });
 
@@ -3904,7 +4857,7 @@ app.post('/api/attendance/join', async (req: Request, res: Response) => {
       return res.json({
         success: true,
         attendanceRecord: record,
-        zoomJoinUrl: schedule?.zoomJoinUrl || 'https://zoom.us/j/98274110294'
+        zoomJoinUrl: course.zoomLink || schedule?.zoomJoinUrl || ''
       });
     }
 
@@ -3918,7 +4871,7 @@ app.post('/api/attendance/join', async (req: Request, res: Response) => {
     res.json({
       success: true,
       attendanceRecord: record,
-      zoomJoinUrl: schedule?.zoomJoinUrl || 'https://zoom.us/j/98274110294'
+      zoomJoinUrl: course.zoomLink || schedule?.zoomJoinUrl || ''
     });
   } catch (error: any) {
     console.error('Attendance logging error:', error);
@@ -4795,6 +5748,9 @@ app.get('/api/calendar/events', async (_req: Request, res: Response) => {
           dateStr: s.dateStr || (s.timeUtc.includes('T') ? s.timeUtc.slice(0, 10) : ''),
           dayOfWeek: s.dayOfWeek,
           timeUtc: s.timeUtc,
+          sourceTimezone: s.sourceTimezone,
+          sourceTime: s.sourceTime,
+          durationMinutes: s.durationMinutes,
           instructorId: s.instructorId || c.instructorId,
           instructorName: s.instructorName || c.instructorName,
           meetingId: s.zoomMeetingId,
@@ -4850,13 +5806,23 @@ app.post('/api/calendar/events', async (req: Request, res: Response) => {
       dateStr,
       dayOfWeek,
       timeUtc,
+      sourceTimezone,
+      sourceTime,
+      durationMinutes,
       instructorId,
       instructorName,
+      meetingId: customMeetingId,
+      zoomMeetingId,
+      meetingPasscode: customPasscode,
+      zoomPasscode,
+      joinUrl: customJoinUrl,
+      zoomJoinUrl,
       type,
       pinnedToBoard,
       pinColor,
       locationOrLabel,
       autoRecord,
+      isLiveNow,
     } = req.body || {};
 
     if (!title || !String(title).trim()) {
@@ -4866,38 +5832,45 @@ app.post('/api/calendar/events', async (req: Request, res: Response) => {
     const validPinColors = new Set(['aqua', 'emerald', 'crimson', 'amber']);
     const validTypes = new Set(['lecture', 'quiz', 'homework', 'project', 'academic_date', 'event']);
 
-    // Build startUtc from explicit dateStr + timeUtc if provided
-    let resolvedStartUtc = String(startUtc || '').trim();
+    const resolvedSourceTz =
+      typeof sourceTimezone === 'string' && isValidTimezone(sourceTimezone)
+        ? sourceTimezone.trim()
+        : DEFAULT_AMERICAN_TIMEZONE;
     const cleanDateStr = String(dateStr || '').trim();
-    const cleanTimeStr = String(timeUtc || '').trim();
+    const cleanTimeStr = String(sourceTime || timeUtc || '').trim();
+
+    // Build startUtc anchored in American Time (or selected sourceTimezone) when dateStr + HH:mm provided
+    let resolvedStartUtc = String(startUtc || '').trim();
     if (!resolvedStartUtc && cleanDateStr) {
-      const hhmm = /^\d{2}:\d{2}/.test(cleanTimeStr) ? cleanTimeStr.slice(0, 5) : '18:00';
-      const parsed = new Date(`${cleanDateStr}T${hhmm}:00Z`);
-      resolvedStartUtc = !Number.isNaN(parsed.getTime())
-        ? parsed.toISOString()
-        : new Date().toISOString();
+      const hhmm = /^\d{1,2}:\d{2}/.test(cleanTimeStr) ? cleanTimeStr.slice(0, 5) : '19:00';
+      resolvedStartUtc = zonedDateTimeToUtcIso(cleanDateStr, hhmm, resolvedSourceTz);
     }
     if (!resolvedStartUtc) {
       resolvedStartUtc = new Date().toISOString();
     }
+
+    const resolvedDurationMins = Math.max(15, Number(durationMinutes) || 90);
+    const resolvedEndUtc =
+      String(endUtc || '').trim() ||
+      new Date(new Date(resolvedStartUtc).getTime() + resolvedDurationMins * 60000).toISOString();
 
     const resolvedDateStr = cleanDateStr || resolvedStartUtc.slice(0, 10);
     const resolvedDay =
       String(dayOfWeek || '').trim() ||
       new Date(resolvedStartUtc).toLocaleDateString('en-US', {
         weekday: 'long',
-        timeZone: 'UTC',
+        timeZone: resolvedSourceTz,
       });
-    const resolvedTime = cleanTimeStr || resolvedStartUtc;
+    const resolvedSourceTime = /^\d{1,2}:\d{2}/.test(cleanTimeStr)
+      ? cleanTimeStr.slice(0, 5)
+      : undefined;
 
-    // Auto-generate Built-In Classroom + Zoom-compatible meeting link
-    const rawCode = `${Math.floor(100 + Math.random() * 900)}${Math.floor(
-      1000 + Math.random() * 9000
-    )}${Math.floor(1000 + Math.random() * 9000)}`;
-    const meetingId = `${rawCode.slice(0, 3)} ${rawCode.slice(3, 7)} ${rawCode.slice(7, 11)}`;
-    const meetingPasscode = `${Math.floor(100000 + Math.random() * 900000)}`;
-    const joinUrl = `/?tab=classroom&room=${rawCode}&pwd=${meetingPasscode}`;
-    const hostStartUrl = `/?tab=classroom&room=${rawCode}&host=1`;
+    // Support custom external Zoom link/ID/passcode OR auto-generate Built-In Sanctuary link
+    const creds = buildMeetingCredentials({
+      joinUrl: customJoinUrl || zoomJoinUrl,
+      meetingId: customMeetingId || zoomMeetingId,
+      passcode: customPasscode || zoomPasscode,
+    });
 
     const resolvedInstructorId = String(instructorId || actor.user.id).trim();
     const resolvedInstructorName = String(
@@ -4919,15 +5892,17 @@ app.post('/api/calendar/events', async (req: Request, res: Response) => {
           dateStr: resolvedDateStr,
           dayOfWeek: resolvedDay,
           timeUtc: resolvedStartUtc,
-          durationMinutes: 90,
+          sourceTimezone: resolvedSourceTz,
+          sourceTime: resolvedSourceTime,
+          durationMinutes: resolvedDurationMins,
           instructorId: resolvedInstructorId,
           instructorName: resolvedInstructorName,
-          zoomMeetingId: meetingId,
-          zoomPasscode: meetingPasscode,
-          zoomJoinUrl: joinUrl,
-          zoomStartUrl: hostStartUrl,
-          isLiveNow: false,
-          recordingStatus: 'idle' as const,
+          zoomMeetingId: creds.meetingId,
+          zoomPasscode: creds.passcode,
+          zoomJoinUrl: creds.joinUrl,
+          zoomStartUrl: creds.hostStartUrl,
+          isLiveNow: Boolean(isLiveNow),
+          recordingStatus: (Boolean(isLiveNow) ? 'recording' : 'idle') as 'recording' | 'idle',
         };
         if (isCloudSqlConfigured()) {
           await updateCourseInSql(targetCourse.id, {
@@ -4948,28 +5923,38 @@ app.post('/api/calendar/events', async (req: Request, res: Response) => {
       courseId: cleanCourseId,
       courseTitle: resolvedCourseTitle,
       startUtc: resolvedStartUtc,
-      endUtc: String(endUtc || resolvedStartUtc),
+      endUtc: resolvedEndUtc,
       dateStr: resolvedDateStr,
       dayOfWeek: resolvedDay,
-      timeUtc: resolvedTime,
+      timeUtc: resolvedStartUtc,
+      sourceTimezone: resolvedSourceTz,
+      sourceTime: resolvedSourceTime,
+      durationMinutes: resolvedDurationMins,
       instructorId: resolvedInstructorId,
       instructorName: resolvedInstructorName,
-      meetingId,
-      meetingPasscode,
-      joinUrl,
-      hostStartUrl,
-      isLiveNow: false,
+      meetingId: creds.meetingId,
+      meetingPasscode: creds.passcode,
+      joinUrl: creds.joinUrl,
+      hostStartUrl: creds.hostStartUrl,
+      isLiveNow: Boolean(isLiveNow),
       autoRecord: autoRecord !== false,
       type: (validTypes.has(String(type)) ? type : 'event') as CalendarEvent['type'],
       pinnedToBoard: pinnedToBoard !== false,
       pinColor: (validPinColors.has(String(pinColor)) ? pinColor : 'aqua') as CalendarEvent['pinColor'],
-      locationOrLabel: String(locationOrLabel || 'Deen Hijrah Live Classroom').trim(),
+      locationOrLabel: String(
+        locationOrLabel || (creds.joinUrl.includes('zoom.us') ? 'Zoom Live Bridge' : 'Deen Hijrah Live Classroom')
+      ).trim(),
       isDerived: false,
     };
 
     if (isCloudSqlConfigured()) {
       const saved = await createEventInSql(newEvent);
-      return res.status(201).json(saved);
+      return res.status(201).json({
+        ...saved,
+        sourceTimezone: resolvedSourceTz,
+        sourceTime: resolvedSourceTime,
+        durationMinutes: resolvedDurationMins,
+      });
     }
 
     db.calendarEvents.unshift(newEvent);
@@ -4986,19 +5971,85 @@ app.patch('/api/calendar/events/:id', async (req: Request, res: Response) => {
     const actor = await requireStaffActor(req, res);
     if (!actor) return;
 
-    const patch: Partial<CalendarEvent> = { ...(req.body || {}) };
-    delete (patch as any).id;
-    delete (patch as any).isDerived;
+    const rawPatch: Partial<CalendarEvent> = { ...(req.body || {}) };
+    delete (rawPatch as any).id;
+    delete (rawPatch as any).isDerived;
+
+    const patch: Partial<CalendarEvent> = { ...rawPatch };
+    if (
+      patch.joinUrl !== undefined ||
+      patch.meetingId !== undefined ||
+      patch.meetingPasscode !== undefined
+    ) {
+      const creds = buildMeetingCredentials({
+        joinUrl: patch.joinUrl,
+        meetingId: patch.meetingId,
+        passcode: patch.meetingPasscode,
+      });
+      patch.joinUrl = creds.joinUrl;
+      patch.meetingId = creds.meetingId;
+      patch.meetingPasscode = creds.passcode;
+      patch.hostStartUrl = creds.hostStartUrl;
+    }
 
     if (isCloudSqlConfigured()) {
+      const existingEvents = await listEventsFromSql();
+      const prev = existingEvents.find((e) => e.id === req.params.id);
       const updated = await updateEventInSql(req.params.id, patch);
       if (!updated) return res.status(404).json({ error: 'Event not found' });
+
+      if (prev?.courseId && (prev.meetingId || updated.meetingId)) {
+        const course = await getCourseByIdFromSql(prev.courseId);
+        if (course) {
+          let changed = false;
+          const nextSchedules = course.schedules.map((s) => {
+            if (prev.meetingId && s.zoomMeetingId === prev.meetingId) {
+              changed = true;
+              return {
+                ...s,
+                ...(updated.title ? { title: updated.title } : {}),
+                ...(updated.startUtc ? { timeUtc: updated.startUtc } : {}),
+                ...(updated.dateStr ? { dateStr: updated.dateStr } : {}),
+                ...(updated.dayOfWeek ? { dayOfWeek: updated.dayOfWeek } : {}),
+                ...(updated.joinUrl ? { zoomJoinUrl: updated.joinUrl } : {}),
+                ...(updated.hostStartUrl ? { zoomStartUrl: updated.hostStartUrl } : {}),
+                ...(updated.meetingId ? { zoomMeetingId: updated.meetingId } : {}),
+                ...(updated.meetingPasscode ? { zoomPasscode: updated.meetingPasscode } : {}),
+                ...(typeof updated.isLiveNow === 'boolean' ? { isLiveNow: updated.isLiveNow } : {}),
+              };
+            }
+            return s;
+          });
+          if (changed) {
+            await updateCourseInSql(course.id, { schedules: nextSchedules }).catch(() => {});
+          }
+        }
+      }
       return res.json(updated);
     }
 
     const ev = db.calendarEvents.find(e => e.id === req.params.id);
     if (!ev) return res.status(404).json({ error: 'Event not found' });
+    const prevMeetingId = ev.meetingId;
     Object.assign(ev, patch);
+    if (ev.courseId && (prevMeetingId || ev.meetingId)) {
+      const course = db.courses.find((c) => c.id === ev.courseId);
+      if (course) {
+        course.schedules.forEach((s) => {
+          if (prevMeetingId && s.zoomMeetingId === prevMeetingId) {
+            if (ev.title) s.title = ev.title;
+            if (ev.startUtc) s.timeUtc = ev.startUtc;
+            if (ev.dateStr) s.dateStr = ev.dateStr;
+            if (ev.dayOfWeek) s.dayOfWeek = ev.dayOfWeek;
+            if (ev.joinUrl) s.zoomJoinUrl = ev.joinUrl;
+            if (ev.hostStartUrl) s.zoomStartUrl = ev.hostStartUrl;
+            if (ev.meetingId) s.zoomMeetingId = ev.meetingId;
+            if (ev.meetingPasscode) s.zoomPasscode = ev.meetingPasscode;
+            if (typeof ev.isLiveNow === 'boolean') s.isLiveNow = ev.isLiveNow;
+          }
+        });
+      }
+    }
     saveDb(db);
     res.json({ ...ev, isDerived: false });
   } catch (error: any) {
@@ -5097,9 +6148,31 @@ Respond with deep academic clarity, respectful Islamic etiquette (e.g. including
   });
 });
 
-// Ensure unknown /api/* routes always return JSON instead of SPA HTML/text
+// Ensure unknown /api/* routes and Express body/middleware errors always return JSON
 app.all('/api/*', (_req: Request, res: Response) => {
   res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+app.use((err: any, req: Request, res: Response, next: NextFunction) => {
+  if (res.headersSent) {
+    return next(err);
+  }
+  const isApi = req.path?.startsWith('/api') || req.originalUrl?.startsWith('/api');
+  if (!isApi) {
+    return next(err);
+  }
+  if (err?.type === 'entity.too.large' || err?.status === 413 || err?.statusCode === 413) {
+    return res.status(413).json({
+      error: 'Uploaded file exceeds the maximum server request size. Please choose a smaller file.',
+    });
+  }
+  if (err instanceof SyntaxError && 'body' in err) {
+    return res.status(400).json({ error: 'Invalid JSON request payload.' });
+  }
+  const status = Number(err?.status || err?.statusCode) || 500;
+  return res.status(status).json({
+    error: err?.message || 'Internal server error processing API request.',
+  });
 });
 
 // Setup Vite dev middleware or serve static in production
@@ -5141,4 +6214,9 @@ async function startServer() {
   });
 }
 
-startServer();
+export { app };
+export default app;
+
+if (!IS_VERCEL) {
+  startServer();
+}

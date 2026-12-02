@@ -17,13 +17,11 @@ import {
   FileDown,
   Globe,
   UserCheck,
-  X,
   Upload,
   ExternalLink,
   ClipboardCheck,
   Award,
   Users,
-  CalendarClock,
   Play,
   Star,
   MessageSquare,
@@ -34,30 +32,53 @@ import {
 import confetti from 'canvas-confetti';
 import type {
   AcademicAssessment,
+  CalendarEvent,
   Course,
   CourseReview,
   EnrollmentIntakePayload,
   StudentSubmission,
   User,
 } from '../types';
-import { formatToLocalTime, getUserTimezoneShort } from '../utils/timezone';
+import {
+  formatScheduleWithUSReference,
+  formatToLocalTime,
+  getUserTimezoneShort,
+} from '../utils/timezone';
 import { resolveMediaSrc } from '../assets/fallbacks';
-import { getAuthHeaders } from '../services/firebaseService';
+import {
+  getAuthHeaders,
+  parseApiJsonResponse,
+  readApiResponseJson,
+} from '../services/firebaseService';
 import { CourseRecordingsWorkspace } from './CourseRecordingsWorkspace';
 import { AssignmentSubmissionBox } from './AssignmentSubmissionBox';
 import { ModuleQuizRunner } from './ModuleQuizRunner';
+import { CourseCertificateCard } from './CourseCertificateCard';
 import { SymbolicAvatar } from './SymbolicAvatar';
 import { StarRatingDisplay, StarRatingInput } from './StarRating';
 import {
   findQuizForModule,
+  getCourseModuleProgress,
   loadCompletedModuleIds,
   saveCompletedModuleIds,
   resolveAssessmentTitle,
   MODULE_COMPLETION_EVENT,
 } from '../utils/moduleQuizHelper';
 
+function getSafeHttpUrl(rawUrl?: string | null): string {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? trimmed : '';
+  } catch {
+    return '';
+  }
+}
+
 interface CourseDetailPageProps {
   course: Course | null;
+  events?: CalendarEvent[];
   currentUser: User | null;
   customLogoUrl?: string;
   onBackToCourses: () => void;
@@ -66,6 +87,7 @@ interface CourseDetailPageProps {
     intake: EnrollmentIntakePayload
   ) => Promise<void>;
   onJoinClassWithAttendance: (courseId: string, scheduleId: string) => void;
+  onJoinEventMeeting?: (ev: CalendarEvent) => void;
   onStartMeeting?: (info: {
     title: string;
     courseId: string;
@@ -88,11 +110,13 @@ interface CourseDetailPageProps {
 
 export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
   course,
+  events = [],
   currentUser,
   customLogoUrl,
   onBackToCourses,
   onEnrollWithIntake,
   onJoinClassWithAttendance,
+  onJoinEventMeeting,
   onStartMeeting,
   onNavigateToPortal,
   onNavigateToRegistration,
@@ -186,9 +210,9 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
           credentials: 'include',
         });
         if (res.ok && active) {
-          const data = await res.json();
-          if (Array.isArray(data)) {
-            setMySubmissions(data);
+          const parsed = await parseApiJsonResponse<StudentSubmission[]>(res);
+          if (Array.isArray(parsed.data)) {
+            setMySubmissions(parsed.data);
           }
         }
       } catch {
@@ -259,8 +283,81 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
     ? course.enrolledStudentIds.includes(currentUser.id)
     : false;
   const isStaff = currentUser?.role === 'admin' || currentUser?.role === 'teacher';
-  const orientationCount = (course.videoArchives || []).filter((r) => r.isOrientation).length;
+  const visibleVideoArchives = (course.videoArchives || []).filter(
+    (r) => isStaff || r.approvalStatus !== 'pending'
+  );
   const courseSubmissions = mySubmissions.filter((s) => s.courseId === course.id);
+
+  const courseMeetings = (() => {
+    const items: Array<{
+      key: string;
+      id: string;
+      kind: 'schedule' | 'event';
+      eventObj?: CalendarEvent;
+      title: string;
+      instructorName: string;
+      dateStr?: string;
+      dayOfWeek?: string;
+      timeUtc: string;
+      sourceTimezone?: string;
+      sourceTime?: string;
+      durationMinutes: number;
+      joinUrl?: string;
+      meetingId: string;
+      passcode?: string;
+      isLiveNow?: boolean;
+    }> = [];
+    const seenRooms = new Set<string>();
+    (course.schedules || []).forEach((sch) => {
+      seenRooms.add((sch.zoomMeetingId || sch.zoomJoinUrl || sch.id).replace(/\s+/g, ''));
+      items.push({
+        key: `sch-${sch.id}`,
+        id: sch.id,
+        kind: 'schedule',
+        title: sch.title,
+        instructorName: sch.instructorName || course.instructorName,
+        dateStr: sch.dateStr,
+        dayOfWeek: sch.dayOfWeek,
+        timeUtc: sch.timeUtc,
+        sourceTimezone: sch.sourceTimezone,
+        sourceTime: sch.sourceTime,
+        durationMinutes: sch.durationMinutes || 90,
+        joinUrl: sch.zoomJoinUrl,
+        meetingId: sch.zoomMeetingId,
+        passcode: sch.zoomPasscode,
+        isLiveNow: sch.isLiveNow,
+      });
+    });
+    events
+      .filter((ev) => !ev.isDerived && ev.courseId === course.id && Boolean(ev.joinUrl || ev.meetingId))
+      .forEach((ev) => {
+        const norm = (ev.meetingId || ev.joinUrl || ev.id).replace(/\s+/g, '');
+        if (seenRooms.has(norm)) return;
+        seenRooms.add(norm);
+        items.push({
+          key: `ev-${ev.id}`,
+          id: ev.id,
+          kind: 'event',
+          eventObj: ev,
+          title: ev.title,
+          instructorName: ev.instructorName || course.instructorName,
+          dateStr: ev.dateStr,
+          dayOfWeek: ev.dayOfWeek,
+          timeUtc: ev.startUtc || ev.timeUtc || '',
+          sourceTimezone: ev.sourceTimezone,
+          sourceTime: ev.sourceTime,
+          durationMinutes: ev.durationMinutes || 90,
+          joinUrl: ev.joinUrl,
+          meetingId: ev.meetingId || 'SANCTUARY',
+          passcode: ev.meetingPasscode,
+          isLiveNow: ev.isLiveNow,
+        });
+      });
+    return items;
+  })();
+  const primaryCourseMeeting = courseMeetings[0];
+  const courseZoomLink =
+    getSafeHttpUrl(course.zoomLink) || getSafeHttpUrl(primaryCourseMeeting?.joinUrl);
 
   // Live SeerahVerse-style cohort seat math
   const maxSpots = Math.max(1, course.maxSpots ?? 50);
@@ -381,13 +478,13 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
           query: userText,
         }),
       });
-      const data = await res.json();
+      const data = await readApiResponseJson<{ answer?: string }>(res);
       setTutorMessages((prev) => [
         ...prev,
         {
           sender: 'tutor',
           text:
-            data.answer ||
+            data?.answer ||
             'Thank you for your question. Please review the syllabus modules.',
         },
       ]);
@@ -403,6 +500,247 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
       setIsAskingTutor(false);
     }
   };
+
+  if (enrollDrawerOpen) {
+    return (
+      <section className="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
+        <div className="flex items-center justify-between gap-4">
+          <button
+            type="button"
+            onClick={() => setEnrollDrawerOpen(false)}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-[#0284C7] dark:hover:border-[#00F2FE] transition-colors whitespace-nowrap"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            <span>Back to {course.code} Overview</span>
+          </button>
+          <span className="text-xs font-mono text-[#0284C7] dark:text-[#00F2FE]">
+            Cohort Admission
+          </span>
+        </div>
+
+        <div className="w-full rounded-3xl bg-white dark:bg-[#0A192F] border border-slate-200 dark:border-slate-700 shadow-lg overflow-hidden">
+          <div className="p-6 sm:p-8 bg-gradient-to-r from-[#0F2942] to-[#0A192F] text-white border-b border-slate-800">
+            <div className="text-xs font-mono uppercase tracking-wider text-[#00F2FE]">
+              Cohort Admission &amp; Enrollment · {course.code}
+            </div>
+            <h1 className="text-xl sm:text-2xl font-extrabold mt-1">
+              Enroll in {course.title}
+            </h1>
+            <p className="text-xs sm:text-sm text-slate-300 mt-1">
+              Complete your student intake profile to unlock all class recordings, downloadable PDFs, and live cohort classrooms.
+            </p>
+          </div>
+
+          <div className="px-6 sm:px-8 py-4 bg-slate-50 dark:bg-slate-950/75 border-b border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+            <div>
+              <div className="text-[10px] font-mono uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Students Enrolled
+              </div>
+              <div className="text-sm font-bold text-slate-900 dark:text-white font-mono tabular-nums mt-0.5">
+                {enrolledCount} of {maxSpots}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] font-mono uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Spots Available
+              </div>
+              <div className={`text-sm font-bold font-mono tabular-nums mt-0.5 ${seatTextTone}`}>
+                {spotsAvailable} Remaining ({seatStatusLabel})
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] font-mono uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Tuition &amp; Fee
+              </div>
+              <div className="text-sm font-bold text-emerald-600 dark:text-emerald-400 font-mono tabular-nums mt-0.5">
+                Free ($0 — Waived)
+              </div>
+            </div>
+          </div>
+
+          <form onSubmit={handleSubmitEnrollment} className="p-6 sm:p-8 space-y-4 text-xs sm:text-sm">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Full Name <span className="text-rose-500">*</span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  placeholder="e.g. Zayd Farooq"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                />
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Email Address <span className="text-rose-500">*</span>
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="you@example.com"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                />
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Phone / WhatsApp Number (Optional)
+                </label>
+                <input
+                  type="tel"
+                  value={phoneWhatsApp}
+                  onChange={(e) => setPhoneWhatsApp(e.target.value)}
+                  placeholder="+1 555 234 5678 (optional)"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Age
+                  </label>
+                  <input
+                    type="number"
+                    min={10}
+                    max={99}
+                    value={age}
+                    onChange={(e) => setAge(e.target.value)}
+                    placeholder="24"
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Cohort Track <span className="text-rose-500">*</span>
+                  </label>
+                  <select
+                    value={gender}
+                    onChange={(e) =>
+                      setGender(e.target.value === 'female' ? 'female' : 'male')
+                    }
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                  >
+                    <option value="male">Brothers</option>
+                    <option value="female">Sisters</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Country
+                </label>
+                <input
+                  type="text"
+                  value={country}
+                  onChange={(e) => setCountry(e.target.value)}
+                  placeholder="e.g. United Kingdom"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                />
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  City
+                </label>
+                <input
+                  type="text"
+                  value={city}
+                  onChange={(e) => setCity(e.target.value)}
+                  placeholder="e.g. London"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                />
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Educational Background
+                </label>
+                <input
+                  type="text"
+                  value={educationBackground}
+                  onChange={(e) => setEducationBackground(e.target.value)}
+                  placeholder="High School / University / Alimiyyah"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                />
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Preferred Instruction Language
+                </label>
+                <select
+                  value={preferredLanguage}
+                  onChange={(e) => setPreferredLanguage(e.target.value as any)}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                >
+                  <option value="English">English</option>
+                  <option value="Urdu">Urdu</option>
+                  <option value="Hindi">Hindi</option>
+                  <option value="Bi-lingual">Bi-lingual</option>
+                  <option value="Kashmiri">Kashmiri</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                Learning Goals &amp; Prior Study (Optional)
+              </label>
+              <textarea
+                rows={3}
+                value={motivation}
+                onChange={(e) => setMotivation(e.target.value)}
+                placeholder="Share any relevant background or questions for Instructor Mustaqeem Shaikh..."
+                className="w-full p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+              />
+            </div>
+
+            {enrollError && (
+              <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/70 border border-rose-200 dark:border-rose-500/40 text-xs text-rose-700 dark:text-rose-300">
+                {enrollError}
+              </div>
+            )}
+
+            <div className="pt-3 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 dark:border-slate-800">
+              <div className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                <Globe className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                <span>No payment or transfer required · Free ($0) instant admission</span>
+              </div>
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setEnrollDrawerOpen(false)}
+                  className="px-4 py-2.5 rounded-xl text-xs font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isEnrolling || (isBatchFull && !isStaff)}
+                  className="px-6 py-2.5 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all shadow-md flex items-center gap-2 disabled:opacity-50 whitespace-nowrap"
+                >
+                  <UserCheck className="w-4 h-4" />
+                  {isEnrolling
+                    ? 'Confirming Free Enrollment...'
+                    : isBatchFull && !isStaff
+                    ? 'Batch Full (0 Spots)'
+                    : 'Complete Free Enrollment ($0)'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      </section>
+    );
+  }
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8">
@@ -463,6 +801,12 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
                 {course.title}
               </h1>
 
+              {course.subtitle && (
+                <p className="text-sm sm:text-base font-semibold text-[#0284C7] dark:text-[#00F2FE] leading-snug">
+                  {course.subtitle}
+                </p>
+              )}
+
               <p className="text-sm sm:text-base text-slate-600 dark:text-slate-300 leading-relaxed max-w-2xl">
                 {course.description}
               </p>
@@ -476,10 +820,37 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
                     <CheckCircle2 className="w-4 h-4" />
                     Enrolled Cohort Member
                   </span>
+                  {courseZoomLink ? (
+                    <a
+                      href={courseZoomLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-5 py-2.5 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all shadow-md inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Video className="w-4 h-4" />
+                      <span>Join Live Class</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  ) : primaryCourseMeeting ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (primaryCourseMeeting.eventObj && onJoinEventMeeting) {
+                          onJoinEventMeeting(primaryCourseMeeting.eventObj);
+                        } else {
+                          onJoinClassWithAttendance(course.id, primaryCourseMeeting.id);
+                        }
+                      }}
+                      className="px-5 py-2.5 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all shadow-md inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Video className="w-4 h-4" />
+                      <span>Join Class Meeting</span>
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     onClick={onNavigateToPortal}
-                    className="px-5 py-2.5 rounded-xl text-xs font-bold text-slate-950 bg-[#00F2FE] hover:brightness-110 transition-all shadow-md whitespace-nowrap"
+                    className="px-5 py-2.5 rounded-xl text-xs font-bold text-[#0284C7] dark:text-[#00F2FE] bg-sky-50 dark:bg-slate-900 border border-sky-200 dark:border-slate-700 hover:brightness-110 transition-all whitespace-nowrap"
                   >
                     Open Student Portal →
                   </button>
@@ -502,20 +873,29 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
                   className="px-6 py-3 rounded-xl text-xs sm:text-sm font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all shadow-[0_0_20px_rgba(0,242,254,0.3)] flex items-center gap-2 whitespace-nowrap"
                 >
                   <Sparkles className="w-4 h-4" />
-                  Register for Course — Free ($0)
+                  Register for Course — {course.tuitionLabel || 'Free ($0)'}
                 </button>
               )}
 
-              <button
-                type="button"
-                onClick={() => setActiveTab('recordings')}
-                className="px-5 py-2.5 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-900/90 hover:bg-slate-200 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 transition-colors flex items-center gap-2 whitespace-nowrap"
-              >
-                <Video className="w-4 h-4 text-[#0284C7] dark:text-[#00F2FE]" />
-                {orientationCount > 0
-                  ? `Watch Free Orientation (${orientationCount})`
-                  : 'View Recordings Curriculum'}
-              </button>
+              {(isEnrolled || isStaff) ? (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('recordings')}
+                  className="px-5 py-2.5 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-900/90 hover:bg-slate-200 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 transition-colors flex items-center gap-2 whitespace-nowrap"
+                >
+                  <Video className="w-4 h-4 text-[#0284C7] dark:text-[#00F2FE]" />
+                  <span>View Recordings ({visibleVideoArchives.length})</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onSelectInstructor?.(course.instructorId, course.instructorName)}
+                  className="px-5 py-2.5 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-900/90 hover:bg-slate-200 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 transition-colors flex items-center gap-2 whitespace-nowrap"
+                >
+                  <UserCheck className="w-4 h-4 text-[#0284C7] dark:text-[#00F2FE]" />
+                  <span>Instructor: {course.instructorName}</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -532,59 +912,27 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
               <div className="absolute bottom-3 left-4 right-4 flex items-center justify-between text-[11px] font-mono text-white">
                 <span className="tabular-nums">{courseDurationLabel} · {course.modules.length} Modules</span>
                 <span className="text-[#00F2FE] tabular-nums">
-                  {course.videoArchives.length} Recordings
+                  {visibleVideoArchives.length} Recordings
                 </span>
               </div>
             </div>
           </div>
         </div>
 
-        {/* Full-Width Batch Availability, Time Limit & Free Tuition Bar */}
+        {/* Full-Width SeerahVerse-Style Stat Boxes: Students Enrolled, Spots, Teacher, Duration & Tuition */}
         <div className="border-t border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-950/65 px-6 sm:px-8 lg:px-10 py-5">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 items-center">
-            <div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 items-stretch">
+            <div className="p-3.5 rounded-2xl bg-white dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800">
               <div className="text-[11px] font-mono uppercase tracking-wider text-slate-500 dark:text-slate-400">
                 Students Enrolled
               </div>
               <div className="text-lg font-extrabold text-slate-900 dark:text-white font-mono tabular-nums mt-0.5">
                 {enrolledCount}{' '}
                 <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                  / {maxSpots} limit
+                  / {maxSpots} cap
                 </span>
               </div>
-            </div>
-
-            <div>
-              <div className="text-[11px] font-mono uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                Spots Available
-              </div>
-              <div className={`text-lg font-extrabold font-mono tabular-nums mt-0.5 ${seatTextTone}`}>
-                {spotsAvailable}{' '}
-                <span className="text-xs font-semibold">· {seatStatusLabel}</span>
-              </div>
-            </div>
-
-            <div>
-              <div className="text-[11px] font-mono uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                Duration &amp; Time Limit
-              </div>
-              <div className="text-sm font-extrabold text-slate-900 dark:text-white mt-0.5">
-                {courseDurationLabel}
-              </div>
-              {formattedDeadline && (
-                <div className="text-[11px] font-mono text-[#0284C7] dark:text-[#00F2FE] mt-0.5 tabular-nums flex items-center gap-1">
-                  <CalendarClock className="w-3 h-3 shrink-0" />
-                  <span>Cutoff: {formattedDeadline.localTimeStr}</span>
-                </div>
-              )}
-            </div>
-
-            <div>
-              <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 dark:text-slate-400 mb-1.5 tabular-nums">
-                <span>Cohort Occupancy</span>
-                <span>{seatFillPct}%</span>
-              </div>
-              <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+              <div className="mt-1.5 h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                 <div
                   className={`h-full rounded-full transition-all duration-300 ${seatBarColor}`}
                   style={{ width: `${seatFillPct}%` }}
@@ -592,57 +940,113 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
               </div>
             </div>
 
-            <div>
+            <div className="p-3.5 rounded-2xl bg-white dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800">
+              <div className="text-[11px] font-mono uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Spots Available
+              </div>
+              <div className={`text-lg font-extrabold font-mono tabular-nums mt-0.5 ${seatTextTone}`}>
+                {spotsAvailable}{' '}
+                <span className="text-xs font-semibold">· {seatStatusLabel}</span>
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                {seatFillPct}% Cohort Capacity
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onSelectInstructor?.(course.instructorId, course.instructorName)}
+              className="p-3.5 rounded-2xl bg-white dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800 hover:border-[#0284C7]/60 dark:hover:border-[#00F2FE]/60 text-left transition-all group"
+            >
+              <div className="text-[11px] font-mono uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center justify-between gap-1">
+                <span>Faculty Teacher</span>
+                <ArrowUpRight className="w-3.5 h-3.5 text-[#0284C7] dark:text-[#00F2FE]" />
+              </div>
+              <div className="text-sm font-extrabold text-slate-900 dark:text-white group-hover:text-[#0284C7] dark:group-hover:text-[#00F2FE] mt-1 truncate">
+                {course.instructorName}
+              </div>
+              <div className="text-[11px] font-mono text-[#0284C7] dark:text-[#00F2FE] mt-0.5">
+                View Profile &amp; Bio →
+              </div>
+            </button>
+
+            <div className="p-3.5 rounded-2xl bg-white dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800">
+              <div className="text-[11px] font-mono uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Duration &amp; Language
+              </div>
+              <div className="text-sm font-extrabold text-slate-900 dark:text-white mt-0.5 tabular-nums">
+                {courseDurationLabel} · {course.totalLectures} Lectures
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                {course.language || 'English / Bilingual'}
+                {formattedDeadline ? ` · Cutoff ${formattedDeadline.localTimeStr}` : ''}
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-2xl bg-white dark:bg-slate-900/80 border border-slate-200 dark:border-slate-800">
               <div className="text-[11px] font-mono uppercase tracking-wider text-slate-500 dark:text-slate-400">
                 Program Tuition Fee
               </div>
               <div className="text-lg font-extrabold text-emerald-600 dark:text-emerald-400 font-mono tabular-nums mt-0.5">
-                Free ($0){' '}
-                <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                  · Waived
-                </span>
+                {course.tuitionLabel || 'Free ($0)'}
+              </div>
+              <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                {course.tuitionNote || 'Full Institutional Waiver'}
               </div>
             </div>
           </div>
         </div>
       </section>
 
-      {/* SeerahVerse-Style Deep Course Explanation & Program Outcomes Showcase */}
+      {/* SeerahVerse-Style Deep Course Explanation, Outcomes, Prerequisites, Sources & Schedule Boxes */}
       <section className="rounded-3xl bg-white dark:bg-slate-900/75 border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-4">
           <div>
             <div className="text-[11px] font-mono uppercase tracking-wider text-[#0284C7] dark:text-[#00F2FE] font-semibold">
-              Course Explanation &amp; Academic Scope
+              Course Prospectus &amp; Academic Dossier
             </div>
             <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white tracking-tight mt-0.5">
-              About This Program &amp; Learning Architecture
+              About This Program, Curriculum Scope &amp; Requirements
             </h2>
           </div>
           <span className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-            {course.totalLectures} Lectures · {courseDurationLabel} · Free ($0)
+            {course.totalLectures} Lectures · {courseDurationLabel} · {course.tuitionLabel || 'Free ($0)'}
           </span>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-5 text-xs sm:text-sm">
-          <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-2">
+          <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-2.5">
             <div className="flex items-center gap-2 font-bold text-slate-900 dark:text-white">
               <BookOpen className="w-4 h-4 text-[#0284C7] dark:text-[#00F2FE]" />
               <span>Course Explanation &amp; Thesis</span>
             </div>
-            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              {course.description} Taught with primary classical texts, chronological synthesis, and guided contextual reflection led by {course.instructorName}.
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed whitespace-pre-line">
+              {course.extendedOverview ||
+                `${course.description} Taught with primary classical texts, chronological synthesis, and guided contextual reflection led by ${course.instructorName}.`}
             </p>
+            {course.targetAudience && (
+              <div className="pt-2 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300">
+                <span className="font-bold text-slate-900 dark:text-white">Who Should Attend: </span>
+                {course.targetAudience}
+              </div>
+            )}
           </div>
 
-          <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-2">
+          <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-2.5">
             <div className="flex items-center gap-2 font-bold text-slate-900 dark:text-white">
               <Award className="w-4 h-4 text-[#10B981]" />
               <span>Core Learning Outcomes</span>
             </div>
             <ul className="space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
-              {(course.modules.slice(0, 3).map((m) => m.title).length > 0
-                ? course.modules.slice(0, 3).map((m) => m.title)
-                : ['Master foundational concepts and primary text analysis', 'Apply methodology through supervised exercises', 'Complete structured assessments with faculty feedback']
+              {(course.outcomes && course.outcomes.length > 0
+                ? course.outcomes
+                : course.modules.slice(0, 4).map((m) => m.title).length > 0
+                ? course.modules.slice(0, 4).map((m) => m.title)
+                : [
+                    'Master foundational concepts and primary text analysis',
+                    'Apply methodology through supervised exercises',
+                    'Complete structured assessments with faculty feedback',
+                  ]
               ).map((item, i) => (
                 <li key={i} className="flex items-start gap-1.5">
                   <CheckCircle2 className="w-3.5 h-3.5 text-[#10B981] shrink-0 mt-0.5" />
@@ -655,20 +1059,40 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
           <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-2.5">
             <div className="flex items-center gap-2 font-bold text-slate-900 dark:text-white">
               <Users className="w-4 h-4 text-amber-500" />
-              <span>Eligibility, Cap &amp; Schedule</span>
+              <span>Cohort Facts, Tuition &amp; Teacher</span>
             </div>
             <div className="text-xs text-slate-600 dark:text-slate-300 space-y-1.5">
               <div className="flex justify-between gap-2">
-                <span className="text-slate-500 dark:text-slate-400">Student Cap:</span>
-                <span className="font-mono font-semibold text-slate-900 dark:text-white tabular-nums">{maxSpots} Seats Max</span>
+                <span className="text-slate-500 dark:text-slate-400">Instructor:</span>
+                <button
+                  type="button"
+                  onClick={() => onSelectInstructor?.(course.instructorId, course.instructorName)}
+                  className="font-semibold text-[#0284C7] dark:text-[#00F2FE] hover:underline text-right"
+                >
+                  {course.instructorName}
+                </button>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500 dark:text-slate-400">Enrolled / Cap:</span>
+                <span className="font-mono font-semibold text-slate-900 dark:text-white tabular-nums">
+                  {enrolledCount} / {maxSpots} Students
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500 dark:text-slate-400">Tuition Fee:</span>
+                <span className="font-mono font-bold text-emerald-600 dark:text-emerald-400">
+                  {course.tuitionLabel || 'Free ($0 · Waived)'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500 dark:text-slate-400">Instruction Language:</span>
+                <span className="font-semibold text-slate-900 dark:text-white">
+                  {course.language || 'English'}
+                </span>
               </div>
               <div className="flex justify-between gap-2">
                 <span className="text-slate-500 dark:text-slate-400">Cohort Duration:</span>
                 <span className="font-semibold text-slate-900 dark:text-white">{courseDurationLabel}</span>
-              </div>
-              <div className="flex justify-between gap-2">
-                <span className="text-slate-500 dark:text-slate-400">Registration Fee:</span>
-                <span className="font-mono font-bold text-emerald-600 dark:text-emerald-400">$0.00 (Free)</span>
               </div>
               <div className="flex justify-between gap-2">
                 <span className="text-slate-500 dark:text-slate-400">Registration Status:</span>
@@ -676,6 +1100,82 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
                   {isDeadlinePassed ? 'Deadline Passed' : isBatchFull ? 'Full' : 'Open'}
                 </span>
               </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Second Row of Admin-Authored Rich Info Boxes */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-5 text-xs sm:text-sm">
+          <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-2">
+            <div className="flex items-center gap-2 font-bold text-slate-900 dark:text-white">
+              <ClipboardCheck className="w-4 h-4 text-[#0284C7] dark:text-[#00F2FE]" />
+              <span>Prerequisites &amp; Readiness</span>
+            </div>
+            <ul className="space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
+              {(course.prerequisites && course.prerequisites.length > 0
+                ? course.prerequisites
+                : [
+                    'Open to committed seekers with consistent weekly attendance',
+                    'Ability to follow English academic commentary and take structured notes',
+                    'Dedicated study notebook & respectful digital classroom adab',
+                  ]
+              ).map((req, idx) => (
+                <li key={idx} className="flex items-start gap-1.5">
+                  <span className="text-[#0284C7] dark:text-[#00F2FE] font-bold">•</span>
+                  <span>{req}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+
+          <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-2">
+            <div className="flex items-center gap-2 font-bold text-slate-900 dark:text-white">
+              <FileText className="w-4 h-4 text-emerald-500" />
+              <span>Textbooks &amp; Primary Sources</span>
+            </div>
+            <ul className="space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
+              {(course.textbooksAndSources && course.textbooksAndSources.length > 0
+                ? course.textbooksAndSources
+                : [
+                    'Academy curated study packets & lecture PDFs included upon enrollment',
+                    'Annotated classical texts introduced stage by stage',
+                    'Structured post-module review guides & reading excerpts',
+                  ]
+              ).map((book, idx) => (
+                <li key={idx} className="flex items-start gap-1.5">
+                  <span className="text-emerald-500 font-bold">•</span>
+                  <span>{book}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+
+          <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-2">
+            <div className="flex items-center gap-2 font-bold text-slate-900 dark:text-white">
+              <Clock className="w-4 h-4 text-amber-500" />
+              <span>Weekly Rhythm &amp; Certification</span>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              {course.scheduleSummary ||
+                (primaryCourseMeeting
+                  ? (() => {
+                      const fmt = formatScheduleWithUSReference({
+                        timeUtcOrIso: primaryCourseMeeting.timeUtc,
+                        dayOfWeek: primaryCourseMeeting.dayOfWeek,
+                        dateStr: primaryCourseMeeting.dateStr,
+                        sourceTimezone: primaryCourseMeeting.sourceTimezone,
+                        sourceTime: primaryCourseMeeting.sourceTime,
+                        durationMinutes: primaryCourseMeeting.durationMinutes || 90,
+                        targetTimezone: currentUser?.timezone,
+                      });
+                      return `Weekly live sessions synced from American Reference Time (${fmt.usFormatted}) to your local country time (${fmt.studentFormatted}).`;
+                    })()
+                  : 'Weekly faculty-led sessions with structured recordings and guided reviews.')}
+            </p>
+            <div className="pt-2 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300">
+              <span className="font-bold text-slate-900 dark:text-white">Certificate: </span>
+              {course.certificationPolicy ||
+                'Official Deen Hijrah Academia Completion Certificate unlocked upon finishing all syllabus modules & assessments.'}
             </div>
           </div>
         </div>
@@ -759,7 +1259,8 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
         </motion.div>
       )}
 
-      {/* 2-Column Asymmetric Course Workspace (Left Sticky Rail + Right Multi-Column Canvas) */}
+      {/* STRICT ENROLLMENT GATE: Only enrolled cohort members (and faculty/admin) see the Course Sections Nav Bar */}
+      {(isEnrolled || isStaff) ? (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left Sticky Rail: Section Switcher & 2x2 Bento Course Facts */}
         <aside className="lg:col-span-3 space-y-5 lg:sticky lg:top-20">
@@ -774,8 +1275,14 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
                 {
                   key: 'recordings',
                   label: 'Recordings',
-                  sub: `${course.videoArchives.length} Videos`,
+                  sub: `${visibleVideoArchives.length} Videos`,
                   icon: Video,
+                },
+                {
+                  key: 'materials',
+                  label: 'Materials & PDFs',
+                  sub: `${course.materials.length} Packets`,
+                  icon: FileText,
                 },
                 {
                   key: 'syllabus',
@@ -786,14 +1293,8 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
                 {
                   key: 'schedules',
                   label: 'Live Classes',
-                  sub: `${course.schedules.length} Scheduled`,
+                  sub: `${courseMeetings.length} Scheduled`,
                   icon: Calendar,
-                },
-                {
-                  key: 'materials',
-                  label: 'Materials & PDFs',
-                  sub: `${course.materials.length} Packets`,
-                  icon: FileText,
                 },
                 {
                   key: 'assignments',
@@ -893,7 +1394,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
                 Tuition Fee
               </div>
               <div className="font-bold text-emerald-600 dark:text-emerald-400 mt-1 leading-snug font-mono tabular-nums">
-                Free ($0 · Waived)
+                {course.tuitionLabel || 'Free ($0)'}
               </div>
             </div>
           </div>
@@ -905,7 +1406,7 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
       {/* TAB 1: SourceCode Academy 2-Zone Recordings Workspace */}
       {activeTab === 'recordings' && (
         <CourseRecordingsWorkspace
-          course={course}
+          course={{ ...course, videoArchives: visibleVideoArchives }}
           isEnrolled={isEnrolled}
           isAdmin={currentUser?.role === 'admin'}
           isStaff={isStaff}
@@ -916,12 +1417,18 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
       )}
 
       {/* TAB 2: Progressive Syllabus Modules & Post-Module Auto-Graded Quizzes */}
-      {activeTab === 'syllabus' && (
+      {activeTab === 'syllabus' && (() => {
+        const moduleProgress = getCourseModuleProgress(
+          course,
+          completedModuleIds,
+          courseSubmissions
+        );
+        return (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
             <span>{course.modules.length} Structured Curriculum Stages</span>
             <span className="font-mono tabular-nums">
-              {completedModuleIds.length} / {course.modules.length} Completed · Post-Module Quizzes Enabled
+              {moduleProgress.completedCount} / {moduleProgress.totalCount} Completed · Post-Module Quizzes Enabled
             </span>
           </div>
 
@@ -1110,56 +1617,113 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
               Modules will be published shortly by {course.instructorName}.
             </div>
           )}
+
+          {currentUser && (isEnrolled || isStaff) && (
+            <CourseCertificateCard
+              student={currentUser}
+              course={course}
+              progress={moduleProgress}
+              submissions={courseSubmissions}
+            />
+          )}
         </div>
-      )}
+        );
+      })()}
 
       {/* TAB 3: Live Schedules */}
       {activeTab === 'schedules' && (
         <div className="space-y-4">
-          <div className="p-4 bg-white dark:bg-slate-900/80 rounded-2xl border border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
+          <div className="p-4 bg-white dark:bg-slate-900/80 rounded-2xl border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-2 text-slate-700 dark:text-slate-300">
               <Clock className="w-4 h-4 text-[#0284C7] dark:text-[#00F2FE]" />
               <span>
-                Local Timezone Detected:{' '}
+                Your Country Timezone:{' '}
                 <strong className="font-mono text-slate-900 dark:text-white">
-                  {getUserTimezoneShort()}
+                  {currentUser?.timezone || getUserTimezoneShort()}
                 </strong>
               </span>
             </div>
             <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">
-              Auto-Clock Active
+              American Class Anchor · Auto-Converted to Your Country
             </span>
           </div>
 
-          {course.schedules.length > 0 ? (
+          {courseZoomLink && (isEnrolled || isStaff) && (
+            <div className="p-5 rounded-2xl bg-sky-50 dark:bg-slate-900/90 border border-sky-200 dark:border-[#00F2FE]/30 flex flex-col sm:flex-row sm:items-center justify-between gap-4 shadow-sm">
+              <div className="space-y-1">
+                <div className="text-xs font-mono uppercase tracking-wider text-[#0284C7] dark:text-[#00F2FE] font-bold flex items-center gap-1.5">
+                  <Video className="w-4 h-4" />
+                  <span>Course Zoom Classroom</span>
+                </div>
+                <h4 className="text-sm font-bold text-slate-900 dark:text-white">
+                  {course.title} — Direct Live Class Link
+                </h4>
+                <p className="text-xs text-slate-600 dark:text-slate-300">
+                  Instructor: {course.instructorName}
+                </p>
+              </div>
+              <a
+                href={courseZoomLink}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-5 py-2.5 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all shadow-md inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Video className="w-4 h-4" />
+                <span>Join Live Class</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            </div>
+          )}
+
+          {courseMeetings.length > 0 ? (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {course.schedules.map((sch) => {
-                const localTime = formatToLocalTime(sch.timeUtc, sch.dayOfWeek);
+              {courseMeetings.map((sch) => {
+                const dual = formatScheduleWithUSReference({
+                  timeUtcOrIso: sch.timeUtc,
+                  dayOfWeek: sch.dayOfWeek,
+                  dateStr: sch.dateStr,
+                  sourceTimezone: sch.sourceTimezone,
+                  sourceTime: sch.sourceTime,
+                  durationMinutes: sch.durationMinutes || 90,
+                  isLiveNow: sch.isLiveNow,
+                  targetTimezone: currentUser?.timezone,
+                });
+                const resolvedMeetingUrl = getSafeHttpUrl(sch.joinUrl) || getSafeHttpUrl(course.zoomLink);
+                const hasExtZoom = Boolean(resolvedMeetingUrl);
                 return (
                   <div
-                    key={sch.id}
+                    key={sch.key}
                     className="p-5 rounded-2xl bg-white dark:bg-slate-900/75 border border-slate-200 dark:border-slate-800 flex flex-col justify-between gap-4 shadow-sm"
                   >
-                    <div>
-                      <div className="flex flex-wrap items-center gap-2">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-sm font-bold text-slate-900 dark:text-white">
                           {sch.title}
                         </span>
-                        {sch.isLiveNow && (
-                          <span className="text-[11px] font-bold text-rose-500 uppercase font-mono">
-                            · Live Now
-                          </span>
-                        )}
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase font-mono ${
+                            dual.windowStatus === 'live'
+                              ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                              : dual.windowStatus === 'opening_soon'
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          {dual.countdownLabel}
+                        </span>
                       </div>
-                      <div className="text-xs text-emerald-600 dark:text-emerald-400 font-medium mt-0.5">
+                      <div className="text-xs text-emerald-600 dark:text-emerald-400 font-medium">
                         Instructor: {sch.instructorName || course.instructorName}
                       </div>
-                      <div className="mt-1 text-xs font-mono text-slate-600 dark:text-slate-300">
+                      <div className="text-xs font-mono text-slate-700 dark:text-slate-200">
                         <span className="text-[#0284C7] dark:text-[#00F2FE] font-bold">
-                          {localTime.localTimeStr}
+                          Your Time: {dual.localDayStr} ({sch.dateStr || dual.localDateStr}) · {dual.localTimeStr}
                         </span>{' '}
-                        ({sch.dateStr ? `${sch.dateStr} · ` : ''}
-                        {localTime.localDayStr}) · {sch.durationMinutes} mins
+                        <span className="text-[11px] text-slate-500">({dual.studentTzShort})</span>
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                        US Reference: {dual.usFormatted} · {sch.durationMinutes || 90} mins · ID: {sch.meetingId}
+                        {sch.passcode ? ` · PIN: ${sch.passcode}` : ''}
                       </div>
                     </div>
 
@@ -1174,9 +1738,9 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
                               courseTitle: course.title,
                               scheduleId: sch.id,
                               instructorName: sch.instructorName || course.instructorName,
-                              meetingId: sch.zoomMeetingId,
-                              meetingPasscode: sch.zoomPasscode,
-                              joinUrl: sch.zoomJoinUrl,
+                              meetingId: sch.meetingId,
+                              meetingPasscode: sch.passcode,
+                              joinUrl: resolvedMeetingUrl || sch.joinUrl,
                             })
                           }
                           className="px-4 py-2 rounded-xl text-xs font-bold text-slate-950 bg-amber-400 hover:bg-amber-300 transition-all flex items-center gap-1.5"
@@ -1186,14 +1750,44 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
                         </button>
                       )}
                       {isEnrolled || isStaff ? (
-                        <button
-                          type="button"
-                          onClick={() => onJoinClassWithAttendance(course.id, sch.id)}
-                          className="px-4 py-2 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all flex items-center gap-1.5"
-                        >
-                          <Video className="w-3.5 h-3.5" />
-                          Join Meeting
-                        </button>
+                        <>
+                          {hasExtZoom && resolvedMeetingUrl && (
+                            <a
+                              href={resolvedMeetingUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-4 py-2 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all inline-flex items-center gap-1.5 whitespace-nowrap"
+                            >
+                              <Video className="w-3.5 h-3.5" />
+                              <span>Join Live Class</span>
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (sch.kind === 'event' && sch.eventObj && onJoinEventMeeting) {
+                                onJoinEventMeeting(sch.eventObj);
+                              } else {
+                                onJoinClassWithAttendance(course.id, sch.id);
+                              }
+                            }}
+                            className={
+                              hasExtZoom
+                                ? 'px-3 py-2 rounded-xl text-xs font-semibold text-[#0284C7] dark:text-[#00F2FE] bg-sky-50 dark:bg-slate-800 border border-sky-200 dark:border-slate-700 inline-flex items-center gap-1.5 whitespace-nowrap'
+                                : 'px-4 py-2 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all flex items-center gap-1.5 whitespace-nowrap'
+                            }
+                          >
+                            <Video className="w-3.5 h-3.5" />
+                            <span>
+                              {hasExtZoom
+                                ? 'Open Portal Classroom'
+                                : dual.isLiveOrOpening
+                                ? 'Join Live Now'
+                                : 'Join Meeting'}
+                            </span>
+                          </button>
+                        </>
                       ) : (
                         <button
                           type="button"
@@ -1209,11 +1803,11 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
                 );
               })}
             </div>
-          ) : (
+          ) : !courseZoomLink ? (
             <div className="p-10 text-center bg-white dark:bg-slate-900/40 rounded-2xl border border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 text-xs">
               No live sessions scheduled currently.
             </div>
-          )}
+          ) : null}
         </div>
       )}
 
@@ -1227,15 +1821,15 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
                 Lecture Supplementary PDFs
               </div>
               <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                {course.videoArchives.filter((rec) => rec.supplementaryPdfUrl || rec.supplementaryPdfName).length} Files
+                {visibleVideoArchives.filter((rec) => rec.supplementaryPdfUrl || rec.supplementaryPdfName).length} Files
               </span>
             </div>
 
-            {course.videoArchives.some(
+            {visibleVideoArchives.some(
               (rec) => rec.supplementaryPdfUrl || rec.supplementaryPdfName
             ) ? (
               <div className="space-y-2.5">
-                {course.videoArchives
+                {visibleVideoArchives
                   .filter((rec) => rec.supplementaryPdfUrl || rec.supplementaryPdfName)
                   .map((rec) => {
                     const canDownload = Boolean(
@@ -2136,231 +2730,130 @@ export const CourseDetailPage: React.FC<CourseDetailPageProps> = ({
       )}
         </div>
       </div>
-
-      {/* SeerahVerse-Inspired Structured Enrollment Application Modal */}
-      {enrollDrawerOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/80 backdrop-blur-md overflow-y-auto">
-          <div className="relative w-full max-w-2xl rounded-3xl bg-white dark:bg-[#0A192F] border border-slate-200 dark:border-slate-700 shadow-2xl overflow-hidden my-6">
-            <div className="p-6 bg-gradient-to-r from-[#0F2942] to-[#0A192F] text-white border-b border-slate-800 flex items-start justify-between gap-4">
+      ) : (
+        /* Unenrolled Visitor Showcase (Course Sections Navigation Bar Hidden Until Enrolled) */
+        <div className="space-y-6">
+          {/* Public Syllabus Stage Preview */}
+          <section className="rounded-3xl bg-white dark:bg-slate-900/75 border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-4">
               <div>
-                <div className="text-[11px] font-mono uppercase tracking-wider text-[#00F2FE]">
-                  Cohort Admission &amp; Enrollment · {course.code}
+                <div className="text-[11px] font-mono uppercase tracking-wider text-[#0284C7] dark:text-[#00F2FE] font-semibold">
+                  Curriculum Preview
                 </div>
-                <h2 className="text-lg sm:text-xl font-extrabold mt-1">
-                  Enroll in {course.title}
+                <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white tracking-tight mt-0.5">
+                  Syllabus Stages ({course.modules.length} Modules)
                 </h2>
-                <p className="text-xs text-slate-300 mt-1">
-                  Complete your student intake profile to unlock all locked class recordings, downloadable PDFs, and live cohort classrooms.
-                </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setEnrollDrawerOpen(false)}
-                className="p-2 rounded-xl text-slate-400 hover:text-white hover:bg-slate-800"
-                aria-label="Close enrollment form"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <span className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                {course.totalLectures} Lectures Total
+              </span>
             </div>
 
-            <div className="px-6 py-4 bg-slate-50 dark:bg-slate-950/75 border-b border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-              <div>
-                <div className="text-[10px] font-mono uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  Students Enrolled
-                </div>
-                <div className="text-sm font-bold text-slate-900 dark:text-white font-mono tabular-nums mt-0.5">
-                  {enrolledCount} of {maxSpots}
-                </div>
-              </div>
-              <div>
-                <div className="text-[10px] font-mono uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  Spots Available
-                </div>
-                <div className={`text-sm font-bold font-mono tabular-nums mt-0.5 ${seatTextTone}`}>
-                  {spotsAvailable} Remaining ({seatStatusLabel})
-                </div>
-              </div>
-              <div>
-                <div className="text-[10px] font-mono uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  Tuition &amp; Fee
-                </div>
-                <div className="text-sm font-bold text-emerald-600 dark:text-emerald-400 font-mono tabular-nums mt-0.5">
-                  Free ($0 — Waived)
-                </div>
-              </div>
-            </div>
-
-            <form onSubmit={handleSubmitEnrollment} className="p-6 space-y-4 text-xs">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Full Name <span className="text-rose-500">*</span>
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={fullName}
-                    onChange={(e) => setFullName(e.target.value)}
-                    placeholder="e.g. Zayd Farooq"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
-                  />
-                </div>
-
-                <div>
-                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Email Address <span className="text-rose-500">*</span>
-                  </label>
-                  <input
-                    type="email"
-                    required
-                    value={email}
-                    onChange={(e) => setEmail(e.target.value)}
-                    placeholder="you@example.com"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
-                  />
-                </div>
-
-                <div>
-                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Phone / WhatsApp Number (Optional)
-                  </label>
-                  <input
-                    type="tel"
-                    value={phoneWhatsApp}
-                    onChange={(e) => setPhoneWhatsApp(e.target.value)}
-                    placeholder="+1 555 234 5678 (optional)"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
-                  />
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Age
-                    </label>
-                    <input
-                      type="number"
-                      min={10}
-                      max={99}
-                      value={age}
-                      onChange={(e) => setAge(e.target.value)}
-                      placeholder="24"
-                      className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Cohort Track <span className="text-rose-500">*</span>
-                    </label>
-                    <select
-                      value={gender}
-                      onChange={(e) =>
-                        setGender(e.target.value === 'female' ? 'female' : 'male')
-                      }
-                      className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
-                    >
-                      <option value="male">Brothers</option>
-                      <option value="female">Sisters</option>
-                    </select>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Country
-                  </label>
-                  <input
-                    type="text"
-                    value={country}
-                    onChange={(e) => setCountry(e.target.value)}
-                    placeholder="e.g. United Kingdom"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
-                  />
-                </div>
-
-                <div>
-                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    City
-                  </label>
-                  <input
-                    type="text"
-                    value={city}
-                    onChange={(e) => setCity(e.target.value)}
-                    placeholder="e.g. London"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
-                  />
-                </div>
-
-                <div>
-                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Educational Background
-                  </label>
-                  <input
-                    type="text"
-                    value={educationBackground}
-                    onChange={(e) => setEducationBackground(e.target.value)}
-                    placeholder="High School / University / Alimiyyah"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
-                  />
-                </div>
-
-                <div>
-                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Preferred Instruction Language
-                  </label>
-                  <select
-                    value={preferredLanguage}
-                    onChange={(e) => setPreferredLanguage(e.target.value as any)}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+            {course.modules.length > 0 ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {course.modules.map((mod, idx) => (
+                  <div
+                    key={mod.id}
+                    className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-2"
                   >
-                    <option value="English">English</option>
-                    <option value="Urdu">Urdu</option>
-                    <option value="Hindi">Hindi</option>
-                    <option value="Bi-lingual">Bi-lingual</option>
-                    <option value="Kashmiri">Kashmiri</option>
-                  </select>
+                    <div className="text-[11px] font-mono font-bold text-[#0284C7] dark:text-[#00F2FE] tabular-nums">
+                      Stage {String(idx + 1).padStart(2, '0')} · {mod.lecturesCount} Lectures
+                    </div>
+                    <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">
+                      {mod.title}
+                    </h3>
+                    <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                      {mod.description}
+                    </p>
+                    {mod.learningObjectives && mod.learningObjectives.length > 0 && (
+                      <ul className="space-y-1 pt-1 text-xs text-slate-500 dark:text-slate-400 pl-4 list-disc">
+                        {mod.learningObjectives.slice(0, 3).map((obj, i) => (
+                          <li key={i}>{obj}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Structured syllabus stages will be published by {course.instructorName}.
+              </p>
+            )}
+          </section>
+
+          {/* Student Reviews Preview (Read-Only) */}
+          {currentCourseReviews.length > 0 && (
+            <section className="rounded-3xl bg-white dark:bg-slate-900/75 border border-slate-200 dark:border-slate-800 p-6 sm:p-8 shadow-sm space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-3">
+                <div>
+                  <div className="text-[11px] font-mono uppercase tracking-wider text-amber-500 font-semibold">
+                    Student Feedback
+                  </div>
+                  <h2 className="text-lg font-extrabold text-slate-900 dark:text-white mt-0.5">
+                    Verified Learner Reviews
+                  </h2>
+                </div>
+                <div className="flex items-center gap-2 text-xs font-mono text-slate-600 dark:text-slate-300">
+                  <StarRatingDisplay rating={averageCourseRating} size="sm" reviewCount={currentCourseReviews.length} />
                 </div>
               </div>
-
-              <div>
-                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Learning Goals &amp; Prior Study (Optional)
-                </label>
-                <textarea
-                  rows={2}
-                  value={motivation}
-                  onChange={(e) => setMotivation(e.target.value)}
-                  placeholder="Share any relevant background or questions for Instructor Mustaqeem Shaikh..."
-                  className="w-full p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
-                />
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {currentCourseReviews.slice(0, 4).map((rev) => (
+                  <div
+                    key={rev.id}
+                    className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-2 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-slate-900 dark:text-white">{rev.authorName}</span>
+                      <StarRatingDisplay rating={rev.rating} size="xs" showNumeric={false} />
+                    </div>
+                    <p className="text-slate-600 dark:text-slate-300 leading-relaxed line-clamp-3">
+                      {rev.comment}
+                    </p>
+                  </div>
+                ))}
               </div>
+            </section>
+          )}
 
-              {enrollError && (
-                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/70 border border-rose-200 dark:border-rose-500/40 text-rose-700 dark:text-rose-300">
-                  {enrollError}
-                </div>
-              )}
-
-              <div className="pt-2 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 dark:border-slate-800">
-                <div className="flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                  <Globe className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-                  <span>No payment or transfer required · Free ($0) instant admission</span>
-                </div>
+          {/* Enrollment Unlock Notice */}
+          <section className="rounded-3xl bg-gradient-to-br from-sky-50 via-white to-emerald-50 dark:from-[#0F2942] dark:via-[#0A192F] dark:to-emerald-950/40 border border-[#0284C7]/30 dark:border-[#00F2FE]/35 p-6 sm:p-8 shadow-lg flex flex-col lg:flex-row lg:items-center justify-between gap-6">
+            <div className="space-y-2 max-w-2xl">
+              <div className="inline-flex items-center gap-2 text-[11px] font-mono uppercase tracking-wider text-[#0284C7] dark:text-[#00F2FE] font-bold">
+                <Lock className="w-3.5 h-3.5" />
+                <span>Course Navigation &amp; Student Workspace Unlocked Upon Enrollment</span>
+              </div>
+              <h3 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white tracking-tight">
+                Enroll Free to Unlock Recordings, Materials, Live Classes &amp; Certificate
+              </h3>
+              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                Once enrolled, your private Course Sections bar unlocks immediately with {visibleVideoArchives.length} Recordings, {course.materials.length} Study Materials &amp; PDFs, Interactive Syllabus Quizzes, Live Zoom Classrooms, Assignment Submissions, and your Completion Certificate.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3 shrink-0">
+              {!isRegistrationBlocked && (
                 <button
-                  type="submit"
-                  disabled={isEnrolling || (isBatchFull && !isStaff)}
-                  className="px-6 py-2.5 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all shadow-md flex items-center gap-2 disabled:opacity-50 whitespace-nowrap"
+                  type="button"
+                  onClick={handleOpenEnrollmentForm}
+                  className="px-6 py-3 rounded-xl text-xs sm:text-sm font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all shadow-md inline-flex items-center gap-2 whitespace-nowrap"
                 >
-                  <UserCheck className="w-4 h-4" />
-                  {isEnrolling
-                    ? 'Confirming Free Enrollment...'
-                    : isBatchFull && !isStaff
-                    ? 'Batch Full (0 Spots)'
-                    : 'Complete Free Enrollment ($0)'}
+                  <Sparkles className="w-4 h-4" />
+                  <span>Enroll Free Now ($0)</span>
                 </button>
-              </div>
-            </form>
-          </div>
+              )}
+              {!currentUser && onNavigateAuth && (
+                <button
+                  type="button"
+                  onClick={() => onNavigateAuth('signin')}
+                  className="px-5 py-3 rounded-xl text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-2 whitespace-nowrap"
+                >
+                  <LogIn className="w-4 h-4 text-[#0284C7] dark:text-[#00F2FE]" />
+                  <span>Sign In</span>
+                </button>
+              )}
+            </div>
+          </section>
         </div>
       )}
     </div>

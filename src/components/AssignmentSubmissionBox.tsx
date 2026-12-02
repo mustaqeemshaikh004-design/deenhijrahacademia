@@ -10,7 +10,11 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import type { AcademicAssessment, StudentSubmission } from '../types';
-import { getAuthHeaders, uploadPdfDocumentSmart } from '../services/firebaseService';
+import {
+  getAuthHeaders,
+  readApiResponseJson,
+  uploadPdfDocumentSmart,
+} from '../services/firebaseService';
 
 export interface AssignmentSubmissionBoxProps {
   courseId: string;
@@ -116,15 +120,19 @@ export const AssignmentSubmissionBox: React.FC<AssignmentSubmissionBoxProps> = (
         }
       );
 
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.success) {
+      const data = await readApiResponseJson<{
+        success?: boolean;
+        error?: string;
+        submission?: StudentSubmission;
+      }>(res);
+      if (!data?.success) {
         throw new Error(
           data?.error || 'Failed to submit assignment. Please verify your enrollment and sign-in.'
         );
       }
 
       if (data.submission) {
-        onSubmitted(data.submission as StudentSubmission);
+        onSubmitted(data.submission);
       }
       setSuccessMsg('Assignment submitted successfully! Delivered to the instructor review inbox.');
       setContent('');

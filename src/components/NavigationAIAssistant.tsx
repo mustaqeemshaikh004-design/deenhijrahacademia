@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Bot, X, Send, Sparkles, Compass, Calendar, BookOpen, Clock } from 'lucide-react';
+import { Bot, X, Send, Sparkles, Compass } from 'lucide-react';
+import { parseApiJsonResponse } from '../services/firebaseService';
 
 interface NavigationAIAssistantProps {
   onNavigateTab: (tab: string) => void;
@@ -39,12 +40,14 @@ export const NavigationAIAssistant: React.FC<NavigationAIAssistantProps> = ({
           currentPath: window.location.pathname,
         }),
       });
-      const data = await res.json();
+      const parsed = await parseApiJsonResponse<{ answer?: string }>(res);
       setMessages((prev) => [
         ...prev,
         {
           sender: 'assistant',
-          text: data.answer || 'You can explore all courses from the homepage catalog, or check your schedule in the Live Calendar.',
+          text:
+            parsed.data?.answer ||
+            'You can explore all courses from the homepage catalog, or check your schedule in the Live Calendar.',
         },
       ]);
     } catch {

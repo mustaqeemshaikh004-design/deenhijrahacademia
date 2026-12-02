@@ -19,6 +19,7 @@ import {
 import type { AcademicAssessment, StudentSubmission } from '../types';
 import {
   getAuthHeaders,
+  readApiResponseJson,
   uploadPdfDocumentSmart,
 } from '../services/firebaseService';
 
@@ -227,8 +228,17 @@ export const ModuleQuizRunner: React.FC<ModuleQuizRunnerProps> = ({
         }
       );
 
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.success || !data?.submission) {
+      const data = await readApiResponseJson<{
+        success?: boolean;
+        error?: string;
+        submission?: StudentSubmission;
+        totalQuestions?: number;
+        correctCount?: number;
+        percentage?: number;
+        passed?: boolean;
+        passingScorePercent?: number;
+      }>(res);
+      if (!data?.success || !data?.submission) {
         throw new Error(data?.error || 'Unable to save your quiz submission.');
       }
 

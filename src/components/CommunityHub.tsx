@@ -5,12 +5,7 @@ import {
   Heart,
   Send,
   AlertTriangle,
-  Sparkles,
-  Share2,
   ShieldCheck,
-  Image as ImageIcon,
-  Paperclip,
-  CheckCircle2,
   Users
 } from 'lucide-react';
 import type { CommunityPost, ChatMessage, User, Course } from '../types';

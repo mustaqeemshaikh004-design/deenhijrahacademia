@@ -554,5 +554,56 @@ describe('Deen Hijrah Academia Firestore Security Rules — Dirty Dozen & Master
       })
     );
   });
+
+  test('15. Academic Library Resources: Admin-only creation, strict resourceKind enum, and public list', async () => {
+    const adminDb = testEnv.authenticatedContext(CHANCELLOR_UID, { email: CHANCELLOR_EMAIL, email_verified: true }).firestore();
+    const aliceDb = testEnv.authenticatedContext('student-alice', { email: 'alice@example.com', email_verified: true }).firestore();
+
+    await assertSucceeds(
+      setDoc(doc(adminDb, 'libraryResources', 'lib-playlist-1'), {
+        id: 'lib-playlist-1',
+        title: 'Foundations of Seerah Lecture Series',
+        description: 'Complete playlist of introductory recorded lectures.',
+        resourceKind: 'playlist',
+        mediaUrl: 'https://www.youtube.com/playlist?list=PL123456',
+        embedUrl: 'https://www.youtube.com/embed/videoseries?list=PL123456',
+        storagePath: '',
+        thumbnailUrl: 'fallback://course',
+        authorOrSpeaker: 'Mustaqeem Shaikh',
+        category: 'Seerah & History',
+        durationOrPages: '12 Lectures',
+        courseId: '',
+        isPublished: true,
+        uploadedBy: CHANCELLOR_UID,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+
+    const libraryQuery = query(collection(aliceDb, 'libraryResources'), where('isPublished', '==', true));
+    assert.ok(await assertSucceeds(getDocs(libraryQuery)));
+
+    await assertFails(
+      setDoc(doc(aliceDb, 'libraryResources', 'lib-hack-1'), {
+        id: 'lib-hack-1',
+        title: 'Unauthorized Library Item',
+        description: 'Attempt by student.',
+        resourceKind: 'book',
+        mediaUrl: 'https://example.com/book.pdf',
+        embedUrl: 'https://example.com/book.pdf',
+        storagePath: '',
+        thumbnailUrl: '',
+        authorOrSpeaker: 'Alice',
+        category: 'General',
+        durationOrPages: '10 pp',
+        courseId: '',
+        isPublished: true,
+        uploadedBy: 'student-alice',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
+  });
 });
+
 

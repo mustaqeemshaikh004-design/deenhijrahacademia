@@ -24,9 +24,9 @@ import {
   SlidersHorizontal,
   Clock,
   Users,
-  X,
   BarChart3,
 } from 'lucide-react';
+import { motion } from 'motion/react';
 import type {
   CalendarEvent,
   CompletedVideoArchive,
@@ -39,14 +39,31 @@ import { CircularProfileSeal } from './CircularProfileSeal';
 import { AssessmentsStudio } from './AssessmentsStudio';
 import { TeacherEngagementDashboard } from './TeacherEngagementDashboard';
 import { LiveSessionContext } from './LiveClassroomModal';
+import { ProtectedVideoPlayer } from './ProtectedVideoPlayer';
+import { PendingRecordingsBox } from './PendingRecordingsBox';
+import {
+  CourseInfoDraft,
+  RichCourseInfoFields,
+  courseToInfoDraft,
+  createEmptyCourseInfoDraft,
+  infoDraftToCoursePatch,
+} from './RichCourseInfoFields';
 import {
   getAuthHeaders,
+  parseApiJsonResponse,
+  readApiResponseJson,
   uploadAssetSmart,
   uploadMp4VideoSmart,
   uploadPdfDocumentSmart,
 } from '../services/firebaseService';
 import { resolveMediaSrc } from '../assets/fallbacks';
-import { formatToLocalTime } from '../utils/timezone';
+import {
+  AMERICAN_TIMEZONE_OPTIONS,
+  DEFAULT_AMERICAN_TIMEZONE,
+  formatScheduleWithUSReference,
+  formatToLocalTime,
+  zonedDateTimeToUtcIso,
+} from '../utils/timezone';
 
 interface TeacherPortalProps {
   currentUser: User;
@@ -56,6 +73,7 @@ interface TeacherPortalProps {
   theme?: 'dark' | 'light';
   onToggleTheme?: () => void;
   onCoursesUpdated: (courses: Course[]) => void;
+  onUpdateCourse?: (courseId: string, patch: Partial<Course>) => Promise<void>;
   onCreateEvent: (eventData: Partial<CalendarEvent>) => Promise<CalendarEvent | void>;
   onDeleteEvent?: (eventId: string) => Promise<void>;
   onStartMeeting: (session: LiveSessionContext) => void;
@@ -106,6 +124,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   theme,
   onToggleTheme,
   onCoursesUpdated,
+  onUpdateCourse,
   onCreateEvent,
   onDeleteEvent,
   onStartMeeting,
@@ -167,7 +186,12 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     const d = new Date(Date.now() + 86400000);
     return DAYS_OF_WEEK[d.getDay()];
   });
-  const [evTimeStr, setEvTimeStr] = useState('14:00');
+  const [evTimeStr, setEvTimeStr] = useState('19:00');
+  const [evSourceTimezone, setEvSourceTimezone] = useState(DEFAULT_AMERICAN_TIMEZONE);
+  const [evDurationMinutes, setEvDurationMinutes] = useState(90);
+  const [evZoomJoinUrl, setEvZoomJoinUrl] = useState('');
+  const [evZoomMeetingId, setEvZoomMeetingId] = useState('');
+  const [evZoomPasscode, setEvZoomPasscode] = useState('');
   const [evLocation, setEvLocation] = useState('Live Online Sanctuary');
   const [evDescription, setEvDescription] = useState('');
   const [evAutoRecord, setEvAutoRecord] = useState(true);
@@ -175,6 +199,25 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   const [evSuccessMsg, setEvSuccessMsg] = useState<string | null>(null);
   const [evErrorMsg, setEvErrorMsg] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const [editingScheduleTarget, setEditingScheduleTarget] = useState<{
+    kind: 'schedule' | 'new_schedule' | 'event';
+    courseId?: string;
+    courseTitle?: string;
+    scheduleId?: string;
+    eventId?: string;
+    title: string;
+    dayOfWeek: string;
+    dateStr: string;
+    sourceTime: string;
+    sourceTimezone: string;
+    durationMinutes: number;
+    zoomJoinUrl: string;
+    zoomMeetingId: string;
+    zoomPasscode: string;
+  } | null>(null);
+  const [schedSaving, setSchedSaving] = useState(false);
+  const [schedError, setSchedError] = useState<string | null>(null);
 
   // Lecture Upload (Thumbnail + Teaser + Lecture + Step 4 Supplementary PDF)
   const [recCourseId, setRecCourseId] = useState(courses[0]?.id || '');
@@ -214,15 +257,36 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
   const [cMaxSpots, setCMaxSpots] = useState(50);
   const [cDurationLabel, setCDurationLabel] = useState('12 Weeks');
   const [cDeadlineLocal, setCDeadlineLocal] = useState('');
+  const [cThumbnail, setCThumbnail] = useState('fallback://course');
+  const [cScheduleDay, setCScheduleDay] = useState('Saturday');
+  const [cScheduleTime, setCScheduleTime] = useState('18:00');
+  const [cScheduleTz, setCScheduleTz] = useState(DEFAULT_AMERICAN_TIMEZONE);
+  const [cZoomJoinUrl, setCZoomJoinUrl] = useState('');
+  const [cZoomMeetingId, setCZoomMeetingId] = useState('');
+  const [cZoomPasscode, setCZoomPasscode] = useState('');
+  const [cThumbUploadPct, setCThumbUploadPct] = useState<number | null>(null);
   const [cBusy, setCBusy] = useState(false);
   const [cError, setCError] = useState<string | null>(null);
+  const [cInfoDraft, setCInfoDraft] = useState<CourseInfoDraft>(() =>
+    createEmptyCourseInfoDraft()
+  );
 
   const [editingCourse, setEditingCourse] = useState<Course | null>(null);
+  const [eTitle, setETitle] = useState('');
+  const [eCode, setECode] = useState('');
+  const [eDesc, setEDesc] = useState('');
+  const [eLevel, setELevel] = useState<Course['level']>('Beginner');
+  const [eThumbnail, setEThumbnail] = useState('fallback://course');
+  const [eZoomLink, setEZoomLink] = useState('');
+  const [eThumbUploadPct, setEThumbUploadPct] = useState<number | null>(null);
   const [eMaxSpots, setEMaxSpots] = useState(50);
   const [eDurationLabel, setEDurationLabel] = useState('12 Weeks');
   const [eDeadlineLocal, setEDeadlineLocal] = useState('');
   const [eLectures, setELectures] = useState(12);
   const [eStatus, setEStatus] = useState<Course['status']>('Open for Enrollment');
+  const [eInfoDraft, setEInfoDraft] = useState<CourseInfoDraft>(() =>
+    createEmptyCourseInfoDraft()
+  );
   const [eBusy, setEBusy] = useState(false);
   const [eError, setEError] = useState<string | null>(null);
 
@@ -232,9 +296,9 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       const headers = await getAuthHeaders();
       const res = await fetch('/api/submissions', { headers, credentials: 'include' });
       if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data)) {
-          setSubmissions(data);
+        const parsed = await parseApiJsonResponse<StudentSubmission[]>(res);
+        if (Array.isArray(parsed.data)) {
+          setSubmissions(parsed.data);
         }
       }
     } catch {
@@ -255,10 +319,22 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
 
   const handleOpenEditCourseLimits = (c: Course) => {
     setEditingCourse(c);
+    setETitle(c.title || '');
+    setECode(c.code || '');
+    setEDesc(c.description || '');
+    setELevel(c.level || 'Beginner');
+    setEThumbnail(c.thumbnail || 'fallback://course');
+    setEZoomLink(
+      c.zoomLink ||
+        (c.schedules?.[0]?.zoomJoinUrl && c.schedules[0].zoomJoinUrl.startsWith('http')
+          ? c.schedules[0].zoomJoinUrl
+          : '')
+    );
     setEMaxSpots(Math.max(1, Number(c.maxSpots) || 50));
     setEDurationLabel(c.durationLabel || '12 Weeks');
     setELectures(c.totalLectures || 12);
     setEStatus(c.status);
+    setEInfoDraft(courseToInfoDraft(c));
     setEError(null);
     if (c.enrollmentDeadlineUtc) {
       const parsed = new Date(c.enrollmentDeadlineUtc);
@@ -275,41 +351,140 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     }
   };
 
+  const handleEditTeacherCourseThumbUpload = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file || !editingCourse) return;
+    setEError(null);
+    setEThumbUploadPct(1);
+    try {
+      const { url } = await uploadAssetSmart(
+        'course_thumbnail',
+        file,
+        (p) => setEThumbUploadPct(p),
+        { courseId: editingCourse.id }
+      );
+      setEThumbnail(url);
+    } catch (err: unknown) {
+      setEError(
+        err instanceof Error ? err.message : 'Course thumbnail upload failed.'
+      );
+    } finally {
+      setEThumbUploadPct(null);
+      e.target.value = '';
+    }
+  };
+
   const handleSaveInstructorCourseLimits = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingCourse) return;
     setEBusy(true);
     setEError(null);
     try {
-      const headers = await getAuthHeaders();
-      const res = await fetch(`/api/courses/${editingCourse.id}`, {
-        method: 'PUT',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json', ...headers },
-        body: JSON.stringify({
-          maxSpots: Math.max(1, Number(eMaxSpots) || 50),
-          durationLabel: eDurationLabel.trim() || '12 Weeks',
-          enrollmentDeadlineUtc: eDeadlineLocal
-            ? new Date(eDeadlineLocal).toISOString()
-            : '',
-          totalLectures: Math.max(1, Number(eLectures) || 12),
-          status: eStatus,
-        }),
-      });
-      const updated = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(updated?.error || 'Could not update course limits.');
+      const patchPayload: Partial<Course> = {
+        ...infoDraftToCoursePatch(eInfoDraft),
+        title: eTitle.trim() || editingCourse.title,
+        code: eCode.trim() || editingCourse.code,
+        description: eDesc.trim() || editingCourse.description,
+        level: eLevel,
+        thumbnail: eThumbnail.trim() || editingCourse.thumbnail,
+        zoomLink: eZoomLink.trim(),
+        maxSpots: Math.max(1, Number(eMaxSpots) || 50),
+        durationLabel: eDurationLabel.trim() || '12 Weeks',
+        enrollmentDeadlineUtc: eDeadlineLocal
+          ? new Date(eDeadlineLocal).toISOString()
+          : '',
+        totalLectures: Math.max(1, Number(eLectures) || 12),
+        status: eStatus,
+      };
+      if (onUpdateCourse) {
+        await onUpdateCourse(editingCourse.id, patchPayload);
+      } else {
+        const headers = await getAuthHeaders();
+        const res = await fetch(`/api/courses/${editingCourse.id}`, {
+          method: 'PUT',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json', ...headers },
+          body: JSON.stringify(patchPayload),
+        });
+        const updated = await readApiResponseJson<Course>(res);
+        onCoursesUpdated(courses.map((item) => (item.id === editingCourse.id ? updated : item)));
       }
-      onCoursesUpdated(courses.map((item) => (item.id === editingCourse.id ? updated : item)));
       setEditingCourse(null);
       if (onRefreshData) {
         await onRefreshData();
       }
     } catch (err: unknown) {
-      setEError(err instanceof Error ? err.message : 'Unable to save limits.');
+      setEError(err instanceof Error ? err.message : 'Unable to save course updates.');
     } finally {
       setEBusy(false);
     }
+  };
+
+  const handleTeacherCourseThumbnailUpload = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setCError(null);
+    setCThumbUploadPct(1);
+    try {
+      const { url } = await uploadAssetSmart(
+        'course_thumbnail',
+        file,
+        (p) => setCThumbUploadPct(p),
+        { courseId: 'draft-teacher-course' }
+      );
+      setCThumbnail(url);
+    } catch (err: unknown) {
+      setCError(
+        err instanceof Error ? err.message : 'Course thumbnail upload failed.'
+      );
+    } finally {
+      setCThumbUploadPct(null);
+      e.target.value = '';
+    }
+  };
+
+  const openCourseClassMeetingEditor = (course: Course) => {
+    setSchedError(null);
+    const primary = course.schedules?.[0];
+    if (primary) {
+      setEditingScheduleTarget({
+        kind: 'schedule',
+        courseId: course.id,
+        courseTitle: course.title,
+        scheduleId: primary.id,
+        title: primary.title || `${course.title} — Live Class Meeting`,
+        dayOfWeek: primary.dayOfWeek || 'Saturday',
+        dateStr: primary.dateStr || '',
+        sourceTime: primary.sourceTime || '18:00',
+        sourceTimezone: primary.sourceTimezone || DEFAULT_AMERICAN_TIMEZONE,
+        durationMinutes: primary.durationMinutes || 90,
+        zoomJoinUrl:
+          (primary.zoomJoinUrl && primary.zoomJoinUrl.startsWith('http')
+            ? primary.zoomJoinUrl
+            : course.zoomLink) || primary.zoomJoinUrl || '',
+        zoomMeetingId: primary.zoomMeetingId || '',
+        zoomPasscode: primary.zoomPasscode || '',
+      });
+      return;
+    }
+    setEditingScheduleTarget({
+      kind: 'new_schedule',
+      courseId: course.id,
+      courseTitle: course.title,
+      title: `${course.title} — Weekly Live Class`,
+      dayOfWeek: 'Saturday',
+      dateStr: '',
+      sourceTime: '18:00',
+      sourceTimezone: DEFAULT_AMERICAN_TIMEZONE,
+      durationMinutes: 90,
+      zoomJoinUrl: course.zoomLink || '',
+      zoomMeetingId: '',
+      zoomPasscode: '',
+    });
   };
 
   const handleCreateInstructorCourse = async (e: React.FormEvent) => {
@@ -322,11 +497,44 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     setCError(null);
     try {
       const headers = await getAuthHeaders();
+      const todayStr = new Date().toISOString().slice(0, 10);
+      const classTimeUtc = zonedDateTimeToUtcIso(
+        todayStr,
+        cScheduleTime || '18:00',
+        cScheduleTz || DEFAULT_AMERICAN_TIMEZONE
+      );
+      const cleanZoomUrl = cZoomJoinUrl.trim();
+      const extractedZoomId = cleanZoomUrl.match(/\/j\/(\d+)/)?.[1];
+
+      const initialSchedule =
+        cleanZoomUrl || cZoomMeetingId.trim()
+          ? [
+              {
+                id: `sch-${Date.now()}`,
+                title: `${cTitle.trim()} — Weekly Live Class`,
+                dayOfWeek: cScheduleDay || 'Saturday',
+                timeUtc: classTimeUtc,
+                sourceTimezone: cScheduleTz || DEFAULT_AMERICAN_TIMEZONE,
+                sourceTime: cScheduleTime || '18:00',
+                durationMinutes: 90,
+                instructorId: currentUser.id,
+                instructorName: `${currentUser.firstName} ${currentUser.lastName}`,
+                zoomMeetingId: cZoomMeetingId.trim() || extractedZoomId || '',
+                zoomPasscode: cZoomPasscode.trim(),
+                zoomJoinUrl: cleanZoomUrl || undefined,
+                isLiveNow: false,
+                recordingStatus: 'idle' as const,
+              },
+            ]
+          : [];
+
+      const infoPatch = infoDraftToCoursePatch(cInfoDraft);
       const res = await fetch('/api/courses', {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json', ...headers },
         body: JSON.stringify({
+          ...infoPatch,
           title: cTitle.trim(),
           code: cCode.trim() || `DHA-${Math.floor(100 + Math.random() * 900)}`,
           description: cDesc.trim(),
@@ -340,12 +548,14 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
           enrollmentDeadlineUtc: cDeadlineLocal
             ? new Date(cDeadlineLocal).toISOString()
             : '',
+          thumbnail: cThumbnail.trim() || 'fallback://course',
+          zoomLink: cleanZoomUrl,
+          modules: infoPatch.modules || [],
+          schedules: initialSchedule,
+          assignments: [],
         }),
       });
-      const created = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(created?.error || 'Could not publish course.');
-      }
+      const created = await readApiResponseJson<Course>(res);
       onCoursesUpdated([created, ...courses]);
       setShowCreateCourseModal(false);
       setCTitle('');
@@ -354,6 +564,11 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       setCMaxSpots(50);
       setCDurationLabel('12 Weeks');
       setCDeadlineLocal('');
+      setCThumbnail('fallback://course');
+      setCZoomJoinUrl('');
+      setCZoomMeetingId('');
+      setCZoomPasscode('');
+      setCInfoDraft(createEmptyCourseInfoDraft());
       if (onRefreshData) {
         await onRefreshData();
       }
@@ -366,9 +581,9 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
 
   const handleDateChange = (nextDate: string) => {
     setEvDateStr(nextDate);
-    const parsed = new Date(`${nextDate}T12:00:00`);
+    const parsed = new Date(`${nextDate}T12:00:00Z`);
     if (!Number.isNaN(parsed.getTime())) {
-      setEvDayOfWeek(DAYS_OF_WEEK[parsed.getDay()]);
+      setEvDayOfWeek(DAYS_OF_WEEK[parsed.getUTCDay()]);
     }
   };
 
@@ -380,10 +595,13 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     setEvSuccessMsg(null);
     try {
       const linkedCourse = courses.find((c) => c.id === evCourseId);
-      const combined = new Date(`${evDateStr}T${evTimeStr}:00`);
-      const isoStart = Number.isNaN(combined.getTime())
-        ? new Date().toISOString()
-        : combined.toISOString();
+      const isoStart =
+        evDateStr && evTimeStr
+          ? zonedDateTimeToUtcIso(evDateStr, evTimeStr, evSourceTimezone || DEFAULT_AMERICAN_TIMEZONE)
+          : new Date().toISOString();
+      const isoEnd = new Date(
+        new Date(isoStart).getTime() + Math.max(15, Number(evDurationMinutes) || 90) * 60000
+      ).toISOString();
 
       await onCreateEvent({
         title: evTitle.trim(),
@@ -392,23 +610,38 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
         courseTitle: linkedCourse?.title || undefined,
         dateStr: evDateStr,
         dayOfWeek: evDayOfWeek,
-        timeUtc: evTimeStr,
+        timeUtc: isoStart,
         startUtc: isoStart,
-        endUtc: isoStart,
+        endUtc: isoEnd,
+        sourceTimezone: evSourceTimezone || DEFAULT_AMERICAN_TIMEZONE,
+        sourceTime: evTimeStr,
+        durationMinutes: Math.max(15, Number(evDurationMinutes) || 90),
+        zoomJoinUrl: evZoomJoinUrl.trim() || undefined,
+        joinUrl: evZoomJoinUrl.trim() || undefined,
+        zoomMeetingId: evZoomMeetingId.trim() || undefined,
+        meetingId: evZoomMeetingId.trim() || undefined,
+        zoomPasscode: evZoomPasscode.trim() || undefined,
+        meetingPasscode: evZoomPasscode.trim() || undefined,
         instructorId: currentUser.id,
         instructorName: `${currentUser.firstName} ${currentUser.lastName}`,
         autoRecord: evAutoRecord,
         type: 'lecture',
         pinnedToBoard: true,
         pinColor: 'emerald',
-        locationOrLabel: evLocation.trim() || 'Live Online Sanctuary',
-      });
+        locationOrLabel:
+          evLocation.trim() ||
+          (evZoomJoinUrl.trim().startsWith('http') ? 'Zoom Live Bridge' : 'Live Online Sanctuary'),
+      } as Partial<CalendarEvent>);
 
       setEvTitle('');
       setEvDescription('');
+      setEvZoomJoinUrl('');
+      setEvZoomMeetingId('');
+      setEvZoomPasscode('');
       setEvSuccessMsg(
-        'Live Class scheduled and meeting room link automatically generated! Enrolled students now see "Join Meeting" in their Student Portal.'
+        'Live Class scheduled in American Reference Time and synced worldwide! Every enrolled student now sees exact timing in their country timezone and synced Join Meeting controls.'
       );
+      if (onRefreshData) await onRefreshData();
     } catch (err: unknown) {
       setEvErrorMsg(err instanceof Error ? err.message : 'Unable to create class event.');
     } finally {
@@ -416,17 +649,133 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     }
   };
 
+  const handleSaveScheduleEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingScheduleTarget) return;
+    setSchedSaving(true);
+    setSchedError(null);
+    try {
+      const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
+      const anchorDate =
+        editingScheduleTarget.dateStr && /^\d{4}-\d{2}-\d{2}$/.test(editingScheduleTarget.dateStr)
+          ? editingScheduleTarget.dateStr
+          : new Date().toISOString().slice(0, 10);
+      const computedUtcIso = zonedDateTimeToUtcIso(
+        anchorDate,
+        editingScheduleTarget.sourceTime || '19:00',
+        editingScheduleTarget.sourceTimezone || DEFAULT_AMERICAN_TIMEZONE
+      );
+      const endUtcIso = new Date(
+        new Date(computedUtcIso).getTime() +
+          Math.max(15, Number(editingScheduleTarget.durationMinutes) || 90) * 60000
+      ).toISOString();
+
+      if (
+        editingScheduleTarget.kind === 'new_schedule' &&
+        editingScheduleTarget.courseId
+      ) {
+        const res = await fetch(
+          `/api/courses/${encodeURIComponent(editingScheduleTarget.courseId)}/schedules`,
+          {
+            method: 'POST',
+            headers,
+            credentials: 'include',
+            body: JSON.stringify({
+              title: editingScheduleTarget.title.trim(),
+              dayOfWeek: editingScheduleTarget.dayOfWeek,
+              dateStr: editingScheduleTarget.dateStr.trim() || undefined,
+              sourceTime: editingScheduleTarget.sourceTime,
+              sourceTimezone: editingScheduleTarget.sourceTimezone,
+              timeUtc: computedUtcIso,
+              durationMinutes: Math.max(15, Number(editingScheduleTarget.durationMinutes) || 90),
+              zoomJoinUrl: editingScheduleTarget.zoomJoinUrl.trim(),
+              zoomMeetingId: editingScheduleTarget.zoomMeetingId.trim(),
+              zoomPasscode: editingScheduleTarget.zoomPasscode.trim(),
+              instructorId: currentUser.id,
+              instructorName: `${currentUser.firstName} ${currentUser.lastName}`,
+            }),
+          }
+        );
+        await readApiResponseJson(res);
+      } else if (
+        editingScheduleTarget.kind === 'schedule' &&
+        editingScheduleTarget.courseId &&
+        editingScheduleTarget.scheduleId
+      ) {
+        const res = await fetch(
+          `/api/courses/${encodeURIComponent(editingScheduleTarget.courseId)}/schedules/${encodeURIComponent(editingScheduleTarget.scheduleId)}`,
+          {
+            method: 'PATCH',
+            headers,
+            credentials: 'include',
+            body: JSON.stringify({
+              title: editingScheduleTarget.title.trim(),
+              dayOfWeek: editingScheduleTarget.dayOfWeek,
+              dateStr: editingScheduleTarget.dateStr.trim() || undefined,
+              sourceTime: editingScheduleTarget.sourceTime,
+              sourceTimezone: editingScheduleTarget.sourceTimezone,
+              timeUtc: computedUtcIso,
+              durationMinutes: Math.max(15, Number(editingScheduleTarget.durationMinutes) || 90),
+              zoomJoinUrl: editingScheduleTarget.zoomJoinUrl.trim(),
+              zoomMeetingId: editingScheduleTarget.zoomMeetingId.trim(),
+              zoomPasscode: editingScheduleTarget.zoomPasscode.trim(),
+            }),
+          }
+        );
+        await readApiResponseJson(res);
+      } else if (editingScheduleTarget.kind === 'event' && editingScheduleTarget.eventId) {
+        const res = await fetch(
+          `/api/calendar/events/${encodeURIComponent(editingScheduleTarget.eventId)}`,
+          {
+            method: 'PATCH',
+            headers,
+            credentials: 'include',
+            body: JSON.stringify({
+              title: editingScheduleTarget.title.trim(),
+              dayOfWeek: editingScheduleTarget.dayOfWeek,
+              dateStr: editingScheduleTarget.dateStr.trim() || undefined,
+              sourceTime: editingScheduleTarget.sourceTime,
+              sourceTimezone: editingScheduleTarget.sourceTimezone,
+              startUtc: computedUtcIso,
+              endUtc: endUtcIso,
+              timeUtc: computedUtcIso,
+              durationMinutes: Math.max(15, Number(editingScheduleTarget.durationMinutes) || 90),
+              joinUrl: editingScheduleTarget.zoomJoinUrl.trim(),
+              meetingId: editingScheduleTarget.zoomMeetingId.trim(),
+              meetingPasscode: editingScheduleTarget.zoomPasscode.trim(),
+            }),
+          }
+        );
+        await readApiResponseJson(res);
+      }
+      setEditingScheduleTarget(null);
+      if (onRefreshData) await onRefreshData();
+    } catch (err: unknown) {
+      setSchedError(err instanceof Error ? err.message : 'Unable to save schedule changes.');
+    } finally {
+      setSchedSaving(false);
+    }
+  };
+
+  const effectiveRecCourseId = recCourseId || courses[0]?.id || '';
+
   const handleThumbUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || !recCourseId) return;
+    if (!file) return;
+    if (!effectiveRecCourseId) {
+      setRecError('Please create or select a course first before uploading a thumbnail.');
+      e.target.value = '';
+      return;
+    }
     setRecError(null);
+    setRecSuccess(null);
     setThumbPct(1);
     try {
       const { url, storagePath } = await uploadAssetSmart(
         'recording_thumbnail',
         file,
         (p) => setThumbPct(p),
-        { courseId: recCourseId, recordingId: pendingRecId }
+        { courseId: effectiveRecCourseId, recordingId: pendingRecId }
       );
       setRecThumbnailUrl(url);
       setRecThumbnailStoragePath(storagePath);
@@ -440,14 +789,20 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
 
   const handleTeaserUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || !recCourseId) return;
+    if (!file) return;
+    if (!effectiveRecCourseId) {
+      setRecError('Please create or select a course first before uploading a teaser.');
+      e.target.value = '';
+      return;
+    }
     setRecError(null);
+    setRecSuccess(null);
     setTeaserPct(1);
     try {
       const res = await uploadMp4VideoSmart(
         'course_teaser',
         file,
-        { courseId: recCourseId, recordingId: pendingRecId, isOrientation: true },
+        { courseId: effectiveRecCourseId, recordingId: pendingRecId, isOrientation: true },
         (p) => setTeaserPct(p)
       );
       setRecTeaserUrl(res.streamUrl);
@@ -462,15 +817,21 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
 
   const handleLectureUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || !recCourseId) return;
+    if (!file) return;
+    if (!effectiveRecCourseId) {
+      setRecError('Please create or select a course first before uploading a lecture.');
+      e.target.value = '';
+      return;
+    }
     setRecError(null);
+    setRecSuccess(null);
     setVideoPct(1);
     try {
       const res = await uploadMp4VideoSmart(
         'course_recording',
         file,
         {
-          courseId: recCourseId,
+          courseId: effectiveRecCourseId,
           recordingId: pendingRecId,
           isOrientation: recIsOrientation,
         },
@@ -491,6 +852,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
     setRecError(null);
+    setRecSuccess(null);
     setPdfUploading(true);
     try {
       const res = await uploadPdfDocumentSmart('supplementary_pdf', file);
@@ -507,21 +869,29 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
 
   const handlePublishRecording = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!recCourseId || !recTitle.trim()) return;
-    if (!recStoragePath && !recVideoUrl.trim() && !recTeaserUrl.trim()) {
-      setRecError('Please upload your lecture video (.MP4) or teaser clip first.');
+    if (!effectiveRecCourseId) {
+      setRecError('Please create a course first before publishing a lecture.');
+      return;
+    }
+    if (!recTitle.trim()) {
+      setRecError('Please enter a lecture title.');
+      return;
+    }
+    if (!recStoragePath && !recVideoUrl.trim() && !recTeaserUrl.trim() && !recTeaserStoragePath) {
+      setRecError('Please upload your lecture video (.MP4) or teaser clip, or paste a stream URL.');
       return;
     }
     setRecSubmitting(true);
     setRecError(null);
     setRecSuccess(null);
     try {
-      await onAddRecording(recCourseId, {
+      const savedTitle = recTitle.trim();
+      await onAddRecording(effectiveRecCourseId, {
         id: pendingRecId,
-        title: recTitle.trim(),
+        title: savedTitle,
         videoUrl: recStoragePath ? '' : recVideoUrl.trim(),
         storagePath: recStoragePath || undefined,
-        teaserUrl: recTeaserStoragePath ? '' : recTeaserUrl.trim() || undefined,
+        teaserUrl: recTeaserUrl.trim() || undefined,
         teaserStoragePath: recTeaserStoragePath || undefined,
         thumbnailUrl: recThumbnailUrl,
         thumbnailStoragePath: recThumbnailStoragePath || undefined,
@@ -533,6 +903,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
         fileSize: recFileSize || undefined,
       });
 
+      setPreviewRecId(pendingRecId);
       setRecTitle('');
       setRecThumbnailUrl('fallback://course');
       setRecThumbnailStoragePath('');
@@ -545,7 +916,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
       setRecPdfName('');
       setRecPdfStoragePath('');
       setPendingRecId(`rec-${Date.now()}`);
-      setRecSuccess('Lecture recording, teaser, and Supplementary PDF permanently saved!');
+      setRecSuccess(`"${savedTitle}" saved and is now live in Saved Lectures below.`);
     } catch (err: unknown) {
       setRecError(err instanceof Error ? err.message : 'Unable to save lecture.');
     } finally {
@@ -560,16 +931,18 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
     setAvatarPct(10);
     try {
       const { url, storagePath } = await uploadAssetSmart('avatar', file, (p) => setAvatarPct(p));
+      const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch(`/api/users/${encodeURIComponent(currentUser.id)}/avatar`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers,
         body: JSON.stringify({
           avatarUrl: url,
           avatarStoragePath: storagePath,
           email: currentUser.email,
         }),
       });
-      if (!res.ok) throw new Error('Unable to update profile photo.');
+      await readApiResponseJson(res, 'Unable to update profile photo.');
       if (onRefreshData) await onRefreshData();
     } catch (err: unknown) {
       setAvatarErr(err instanceof Error ? err.message : 'Avatar upload failed.');
@@ -600,15 +973,25 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
         : true)
   ).length;
   const customLiveEvents = events.filter((ev) => !ev.isDerived);
-  const activeRecCourse = courses.find((c) => c.id === recCourseId) || courses[0];
+  const [previewRecId, setPreviewRecId] = useState<string | null>(null);
+  const activeRecCourse = courses.find((c) => c.id === effectiveRecCourseId) || courses[0];
 
-  const handleCopyInvite = (key: string, meetingId: string) => {
+  const handleCopyInvite = (key: string, meetingId: string, joinUrl?: string) => {
     const cleanId = meetingId.replace(/\s+/g, '');
-    const shareUrl = `${window.location.origin}/?tab=classroom&room=${cleanId}`;
+    const shareUrl =
+      joinUrl && joinUrl.startsWith('http')
+        ? joinUrl
+        : `${window.location.origin}/?tab=classroom&room=${cleanId}`;
     navigator.clipboard?.writeText(shareUrl).catch(() => {});
     setCopiedId(key);
     setTimeout(() => setCopiedId(null), 2000);
   };
+
+  useEffect(() => {
+    if (editingCourse || showCreateCourseModal || editingScheduleTarget) {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, [editingCourse, showCreateCourseModal, editingScheduleTarget]);
 
   if (profileHydrating) {
     return (
@@ -623,6 +1006,814 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
           gender={currentUser.gender}
           theme={portalTheme}
         />
+      </div>
+    );
+  }
+
+  if (editingCourse) {
+    return (
+      <div
+        data-portal-theme={portalTheme}
+        className="min-h-[calc(100vh-4rem)] bg-slate-50 dark:bg-[#071120] text-slate-900 dark:text-slate-100 transition-colors duration-200"
+      >
+        <motion.section
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.2 }}
+          className="py-8 px-4 sm:px-6 lg:px-8 max-w-4xl mx-auto space-y-6"
+        >
+          <div className="flex items-center justify-between gap-4">
+            <button
+              type="button"
+              onClick={() => setEditingCourse(null)}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-[#0284C7] dark:hover:border-[#00F2FE] transition-colors whitespace-nowrap"
+            >
+              <span aria-hidden="true">&larr;</span>
+              <span>Back to Faculty Dashboard</span>
+            </button>
+            <span className="text-xs font-mono uppercase tracking-wider text-[#0284C7] dark:text-[#00F2FE]">
+              {editingCourse.code}
+            </span>
+          </div>
+
+          <div className="rounded-3xl bg-white dark:bg-[#0A192F] border border-slate-200 dark:border-slate-700 p-6 sm:p-8 shadow-lg space-y-5">
+            <div>
+              <div className="text-xs font-mono uppercase text-[#0284C7] dark:text-[#00F2FE]">
+                {editingCourse.code} · Full Course Info, Prospectus &amp; Cohort Limits
+              </div>
+              <h1 className="text-2xl font-extrabold text-slate-900 dark:text-white mt-1">
+                {eTitle || editingCourse.title}
+              </h1>
+            </div>
+
+            <form onSubmit={handleSaveInstructorCourseLimits} className="space-y-5 text-xs sm:text-sm">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="sm:col-span-2">
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Course Title
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={eTitle}
+                    onChange={(e) => setETitle(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Course Code
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={eCode}
+                    onChange={(e) => setECode(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white font-mono"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Course Summary &amp; Overview
+                </label>
+                <textarea
+                  rows={3}
+                  required
+                  value={eDesc}
+                  onChange={(e) => setEDesc(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Academic Level
+                  </label>
+                  <select
+                    value={eLevel}
+                    onChange={(e) => setELevel(e.target.value as Course['level'])}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+                  >
+                    <option value="Beginner">Beginner</option>
+                    <option value="Intermediate">Intermediate</option>
+                    <option value="Advanced">Advanced</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Enrollment Status
+                  </label>
+                  <select
+                    value={eStatus}
+                    onChange={(e) => setEStatus(e.target.value as Course['status'])}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+                  >
+                    <option value="Open for Enrollment">Open for Enrollment</option>
+                    <option value="Active">Active</option>
+                    <option value="Coming Soon">Coming Soon</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Student Limit (Max Seats)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={5000}
+                    required
+                    value={eMaxSpots}
+                    onChange={(e) => setEMaxSpots(Number(e.target.value))}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Total Scheduled Lectures
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1000}
+                    value={eLectures}
+                    onChange={(e) => setELectures(Number(e.target.value))}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Course Duration
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={eDurationLabel}
+                    onChange={(e) => setEDurationLabel(e.target.value)}
+                    placeholder="e.g. 12 Weeks"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Registration Cutoff
+                  </label>
+                  <input
+                    type="datetime-local"
+                    value={eDeadlineLocal}
+                    onChange={(e) => setEDeadlineLocal(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-sky-50/70 dark:bg-slate-950/80 border border-sky-200 dark:border-slate-800 space-y-2">
+                <label
+                  htmlFor="teacher-edit-course-zoom-link"
+                  className="block text-xs font-bold text-[#0284C7] dark:text-[#00F2FE]"
+                >
+                  Zoom Meeting Link
+                </label>
+                <input
+                  id="teacher-edit-course-zoom-link"
+                  type="url"
+                  value={eZoomLink}
+                  onChange={(e) => setEZoomLink(e.target.value)}
+                  placeholder="https://zoom.us/j/..."
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white"
+                />
+              </div>
+
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    Course Cover Thumbnail URL / Upload
+                  </span>
+                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#00F2FE]/15 hover:bg-[#00F2FE]/25 text-[#0284C7] dark:text-[#00F2FE] border border-[#00F2FE]/40 text-xs font-semibold cursor-pointer whitespace-nowrap">
+                    {eThumbUploadPct !== null ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Upload className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {eThumbUploadPct !== null ? `Uploading ${eThumbUploadPct}%` : 'Upload Cover'}
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp,image/svg+xml"
+                      onChange={handleEditTeacherCourseThumbUpload}
+                      disabled={eThumbUploadPct !== null}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+                <input
+                  type="text"
+                  value={eThumbnail}
+                  onChange={(e) => setEThumbnail(e.target.value)}
+                  className="w-full px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-900 dark:text-white"
+                />
+              </div>
+
+              <RichCourseInfoFields
+                draft={eInfoDraft}
+                onChange={setEInfoDraft}
+              />
+
+              {eError && (
+                <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/70 border border-rose-200 dark:border-rose-500/40 text-xs text-rose-700 dark:text-rose-200">
+                  {eError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setEditingCourse(null)}
+                  className="px-4 py-2.5 rounded-xl text-xs font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={eBusy || eThumbUploadPct !== null}
+                  className="px-6 py-2.5 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 disabled:opacity-50 whitespace-nowrap"
+                >
+                  {eBusy ? 'Saving...' : 'Save Course & Syllabus'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </motion.section>
+      </div>
+    );
+  }
+
+  if (showCreateCourseModal) {
+    return (
+      <div
+        data-portal-theme={portalTheme}
+        className="min-h-[calc(100vh-4rem)] bg-slate-50 dark:bg-[#071120] text-slate-900 dark:text-slate-100 transition-colors duration-200"
+      >
+        <motion.section
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.2 }}
+          className="py-8 px-4 sm:px-6 lg:px-8 max-w-4xl mx-auto space-y-6"
+        >
+          <div className="flex items-center justify-between gap-4">
+            <button
+              type="button"
+              onClick={() => {
+                setShowCreateCourseModal(false);
+                setCError(null);
+              }}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-[#0284C7] dark:hover:border-[#00F2FE] transition-colors whitespace-nowrap"
+            >
+              <span aria-hidden="true">&larr;</span>
+              <span>Back to Faculty Dashboard</span>
+            </button>
+            <span className="text-xs font-mono uppercase tracking-wider text-[#0284C7] dark:text-[#00F2FE]">
+              Faculty Course Publisher
+            </span>
+          </div>
+
+          <div className="rounded-3xl bg-white dark:bg-[#0A192F] border border-slate-200 dark:border-slate-700 p-6 sm:p-8 shadow-lg space-y-6">
+            <div>
+              <div className="text-xs font-mono uppercase text-[#0284C7] dark:text-[#00F2FE]">
+                Faculty Course Publisher · Free ($0)
+              </div>
+              <h1 className="text-2xl font-extrabold text-slate-900 dark:text-white mt-1">
+                Create New Course Cohort
+              </h1>
+              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 mt-1">
+                Design your syllabus module, seat limits, and upload a Course Cover Thumbnail for the academy catalog.
+              </p>
+            </div>
+
+            <form onSubmit={handleCreateInstructorCourse} className="space-y-5 text-xs sm:text-sm">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="sm:col-span-2">
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Course Title <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={cTitle}
+                    onChange={(e) => setCTitle(e.target.value)}
+                    placeholder="e.g. Seerah: Deep Understanding"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Course Code
+                  </label>
+                  <input
+                    type="text"
+                    value={cCode}
+                    onChange={(e) => setCCode(e.target.value)}
+                    placeholder="DHA-SRH2"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white font-mono"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Course Explanation &amp; Syllabus Overview <span className="text-rose-500">*</span>
+                </label>
+                <textarea
+                  rows={4}
+                  required
+                  value={cDesc}
+                  onChange={(e) => setCDesc(e.target.value)}
+                  placeholder="Describe what students will learn, methodology, and key texts..."
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Level
+                  </label>
+                  <select
+                    value={cLevel}
+                    onChange={(e) => setCLevel(e.target.value as Course['level'])}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+                  >
+                    <option value="Beginner">Beginner</option>
+                    <option value="Intermediate">Intermediate</option>
+                    <option value="Advanced">Advanced</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Total Lectures
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={cLectures}
+                    onChange={(e) => setCLectures(Number(e.target.value))}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Student Limit
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={5000}
+                    value={cMaxSpots}
+                    onChange={(e) => setCMaxSpots(Number(e.target.value))}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Duration (Time Span)
+                  </label>
+                  <input
+                    type="text"
+                    value={cDurationLabel}
+                    onChange={(e) => setCDurationLabel(e.target.value)}
+                    placeholder="e.g. 12 Weeks"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Registration Cutoff (Optional)
+                  </label>
+                  <input
+                    type="datetime-local"
+                    value={cDeadlineLocal}
+                    onChange={(e) => setCDeadlineLocal(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white tabular-nums"
+                  />
+                </div>
+              </div>
+
+              {/* Course Cover Thumbnail Uploader & Live Preview */}
+              <div className="space-y-3 p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    Course Cover Thumbnail (Auto-watermarked with DHA Logo)
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#00F2FE]/15 hover:bg-[#00F2FE]/25 text-[#0284C7] dark:text-[#00F2FE] border border-[#00F2FE]/40 text-xs font-semibold cursor-pointer whitespace-nowrap">
+                    {cThumbUploadPct !== null ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Upload className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {cThumbUploadPct !== null
+                        ? `Uploading ${cThumbUploadPct}%`
+                        : 'Upload Cover'}
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp,image/svg+xml"
+                      onChange={handleTeacherCourseThumbnailUpload}
+                      disabled={cThumbUploadPct !== null}
+                      className="hidden"
+                    />
+                  </label>
+                </div>
+
+                <input
+                  type="text"
+                  value={cThumbnail}
+                  onChange={(e) => setCThumbnail(e.target.value)}
+                  placeholder="Upload cover above or enter thumbnail URL"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white font-mono"
+                />
+
+                <div className="relative w-52 h-32 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700">
+                  <img
+                    src={resolveMediaSrc(cThumbnail, 'course')}
+                    alt="Course cover preview"
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                  <div className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-slate-950/85 text-[9px] font-mono text-[#00F2FE]">
+                    Deen Hijrah
+                  </div>
+                </div>
+              </div>
+
+              {/* Class Meeting & Zoom Link Setup */}
+              <div className="space-y-3 p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-800 dark:text-white flex items-center gap-1.5">
+                    <Video className="w-4 h-4 text-[#0284C7] dark:text-[#00F2FE]" />
+                    <span>Class Meeting &amp; Zoom Join Link (Students Join from Portal)</span>
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                      Class Day (US Reference)
+                    </label>
+                    <select
+                      value={cScheduleDay}
+                      onChange={(e) => setCScheduleDay(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white"
+                    >
+                      {DAYS_OF_WEEK.map((d) => (
+                        <option key={d} value={d}>{d}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                      Class Time (US)
+                    </label>
+                    <input
+                      type="time"
+                      value={cScheduleTime}
+                      onChange={(e) => setCScheduleTime(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                      American Timezone
+                    </label>
+                    <select
+                      value={cScheduleTz}
+                      onChange={(e) => setCScheduleTz(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white"
+                    >
+                      {AMERICAN_TIMEZONE_OPTIONS.map((tz) => (
+                        <option key={tz.id} value={tz.id}>{tz.label}</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                    Zoom Meeting Link
+                  </label>
+                  <input
+                    type="url"
+                    value={cZoomJoinUrl}
+                    onChange={(e) => setCZoomJoinUrl(e.target.value)}
+                    placeholder="https://zoom.us/j/... (leave blank to auto-create Live Sanctuary Room)"
+                    className="w-full px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white font-mono"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                      Zoom Meeting ID (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={cZoomMeetingId}
+                      onChange={(e) => setCZoomMeetingId(e.target.value)}
+                      placeholder="e.g. 842 9012 4419"
+                      className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                      Zoom Passcode (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={cZoomPasscode}
+                      onChange={(e) => setCZoomPasscode(e.target.value)}
+                      placeholder="e.g. 78699"
+                      className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white font-mono"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <RichCourseInfoFields
+                draft={cInfoDraft}
+                onChange={setCInfoDraft}
+              />
+
+              {cError && (
+                <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/70 border border-rose-200 dark:border-rose-500/40 text-xs text-rose-700 dark:text-rose-200">
+                  {cError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowCreateCourseModal(false);
+                    setCError(null);
+                  }}
+                  className="px-4 py-2.5 rounded-xl text-xs font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={cBusy || cThumbUploadPct !== null}
+                  className="px-6 py-2.5 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 disabled:opacity-50 whitespace-nowrap"
+                >
+                  {cBusy ? 'Publishing...' : 'Publish Free Course'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </motion.section>
+      </div>
+    );
+  }
+
+  if (editingScheduleTarget) {
+    return (
+      <div
+        data-portal-theme={portalTheme}
+        className="min-h-[calc(100vh-4rem)] bg-slate-50 dark:bg-[#071120] text-slate-900 dark:text-slate-100 transition-colors duration-200"
+      >
+        <motion.section
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.2 }}
+          className="py-8 px-4 sm:px-6 lg:px-8 max-w-3xl mx-auto space-y-6"
+        >
+          <div className="flex items-center justify-between gap-4">
+            <button
+              type="button"
+              onClick={() => setEditingScheduleTarget(null)}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-[#0284C7] dark:hover:border-[#00F2FE] transition-colors whitespace-nowrap"
+            >
+              <span aria-hidden="true">&larr;</span>
+              <span>Back to Faculty Dashboard</span>
+            </button>
+            <span className="text-xs font-mono uppercase tracking-wider text-[#0284C7] dark:text-[#00F2FE]">
+              Timezone &amp; Zoom Sync
+            </span>
+          </div>
+
+          <div className="rounded-3xl bg-white dark:bg-[#0A192F] border border-slate-200 dark:border-slate-700 p-6 sm:p-8 shadow-lg space-y-5">
+            <div>
+              <div className="text-xs font-mono uppercase tracking-wider text-[#0284C7] dark:text-[#00F2FE]">
+                {editingScheduleTarget.courseTitle
+                  ? `Course Class Meeting · ${editingScheduleTarget.courseTitle}`
+                  : 'American Class Time Anchor & Zoom Link Sync'}
+              </div>
+              <h1 className="text-2xl font-extrabold text-slate-900 dark:text-white mt-1">
+                {editingScheduleTarget.kind === 'new_schedule'
+                  ? `Attach Zoom Class Meeting — ${editingScheduleTarget.courseTitle || editingScheduleTarget.title}`
+                  : editingScheduleTarget.title}
+              </h1>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                Paste your Zoom link and American class time below. Enrolled students will see a direct Join Meeting button inside their course portal.
+              </p>
+            </div>
+
+            <form onSubmit={handleSaveScheduleEdit} className="space-y-4 text-xs sm:text-sm">
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Session Title
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={editingScheduleTarget.title}
+                  onChange={(e) =>
+                    setEditingScheduleTarget({ ...editingScheduleTarget, title: e.target.value })
+                  }
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Day (US)
+                  </label>
+                  <select
+                    value={editingScheduleTarget.dayOfWeek}
+                    onChange={(e) =>
+                      setEditingScheduleTarget({ ...editingScheduleTarget, dayOfWeek: e.target.value })
+                    }
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+                  >
+                    {DAYS_OF_WEEK.map((d) => (
+                      <option key={d} value={d}>{d}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Date (Opt.)
+                  </label>
+                  <input
+                    type="date"
+                    value={editingScheduleTarget.dateStr}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      let nextDay = editingScheduleTarget.dayOfWeek;
+                      if (val) {
+                        const p = new Date(`${val}T12:00:00Z`);
+                        if (!Number.isNaN(p.getTime())) nextDay = DAYS_OF_WEEK[p.getUTCDay()];
+                      }
+                      setEditingScheduleTarget({
+                        ...editingScheduleTarget,
+                        dateStr: val,
+                        dayOfWeek: nextDay,
+                      });
+                    }}
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    American Time
+                  </label>
+                  <input
+                    type="time"
+                    required
+                    value={editingScheduleTarget.sourceTime}
+                    onChange={(e) =>
+                      setEditingScheduleTarget({ ...editingScheduleTarget, sourceTime: e.target.value })
+                    }
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white font-mono"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-2">
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    American Timezone Anchor
+                  </label>
+                  <select
+                    value={editingScheduleTarget.sourceTimezone}
+                    onChange={(e) =>
+                      setEditingScheduleTarget({
+                        ...editingScheduleTarget,
+                        sourceTimezone: e.target.value,
+                      })
+                    }
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+                  >
+                    {AMERICAN_TIMEZONE_OPTIONS.map((tz) => (
+                      <option key={tz.id} value={tz.id}>{tz.label}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Duration (min)
+                  </label>
+                  <input
+                    type="number"
+                    min={15}
+                    max={360}
+                    value={editingScheduleTarget.durationMinutes}
+                    onChange={(e) =>
+                      setEditingScheduleTarget({
+                        ...editingScheduleTarget,
+                        durationMinutes: Number(e.target.value) || 90,
+                      })
+                    }
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white font-mono tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Synced Zoom / Classroom Join URL
+                </label>
+                <input
+                  type="text"
+                  value={editingScheduleTarget.zoomJoinUrl}
+                  onChange={(e) =>
+                    setEditingScheduleTarget({ ...editingScheduleTarget, zoomJoinUrl: e.target.value })
+                  }
+                  placeholder="https://zoom.us/j/... or /sanctuary-room/..."
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white font-mono"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Zoom Meeting ID
+                  </label>
+                  <input
+                    type="text"
+                    value={editingScheduleTarget.zoomMeetingId}
+                    onChange={(e) =>
+                      setEditingScheduleTarget({
+                        ...editingScheduleTarget,
+                        zoomMeetingId: e.target.value,
+                      })
+                    }
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Meeting Passcode
+                  </label>
+                  <input
+                    type="text"
+                    value={editingScheduleTarget.zoomPasscode}
+                    onChange={(e) =>
+                      setEditingScheduleTarget({
+                        ...editingScheduleTarget,
+                        zoomPasscode: e.target.value,
+                      })
+                    }
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white font-mono"
+                  />
+                </div>
+              </div>
+
+              {schedError && (
+                <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/70 border border-rose-200 dark:border-rose-500/40 text-xs text-rose-700 dark:text-rose-200">
+                  {schedError}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setEditingScheduleTarget(null)}
+                  className="px-4 py-2.5 rounded-xl text-xs font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={schedSaving}
+                  className="px-6 py-2.5 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 disabled:opacity-50 whitespace-nowrap"
+                >
+                  {schedSaving ? 'Syncing...' : 'Save & Sync Worldwide'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </motion.section>
       </div>
     );
   }
@@ -885,7 +2076,75 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
 
       {/* TAB 1: LIVE CLASSES & AUTO-GENERATED CLASSROOM LINKS */}
       {activeTab === 'live' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        <div className="space-y-6">
+          {/* Quick Course Class Meeting Switcher */}
+          {courses.length > 0 && (
+            <div className="p-5 rounded-3xl bg-white dark:bg-[#0B192C] border border-slate-200 dark:border-slate-800 shadow-sm space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                    <Video className="w-4 h-4 text-[#0284C7] dark:text-[#00F2FE]" />
+                    <span>Course Class Meetings (Direct Zoom Links for Enrolled Students)</span>
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    Click &quot;Add Zoom&quot; or &quot;Edit Zoom&quot; on any course to attach or update the Zoom meeting link students click inside their portal.
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                {courses.map((c) => {
+                  const primary = c.schedules?.[0];
+                  const courseZoomUrl =
+                    c.zoomLink && /^https?:\/\//i.test(c.zoomLink)
+                      ? c.zoomLink
+                      : primary?.zoomJoinUrl && /^https?:\/\//i.test(primary.zoomJoinUrl)
+                      ? primary.zoomJoinUrl
+                      : '';
+                  const hasExtZoom = Boolean(courseZoomUrl);
+                  return (
+                    <div
+                      key={`quick-cm-${c.id}`}
+                      className="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#071120] border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[10px] font-mono text-[#0284C7] dark:text-[#00F2FE] font-bold truncate">
+                          {c.code}
+                        </div>
+                        <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                          {c.title}
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                          {hasExtZoom
+                            ? `Zoom Linked${primary?.dayOfWeek ? ` · ${primary.dayOfWeek} ${primary.sourceTime || ''}` : ''}`
+                            : primary
+                            ? `Room ${primary.zoomMeetingId} · ${primary.dayOfWeek}`
+                            : 'No meeting link attached yet'}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => openCourseClassMeetingEditor(c)}
+                        className="px-3 py-1.5 rounded-xl text-[11px] font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all whitespace-nowrap shrink-0"
+                      >
+                        {hasExtZoom || primary ? 'Edit Zoom' : 'Add Zoom'}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <PendingRecordingsBox
+            courses={courses}
+            onUpdateRecording={onUpdateRecording}
+            onDeleteRecording={onDeleteRecording}
+            viewerEmail={currentUser.email}
+            customLogoUrl={customLogoUrl}
+          />
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           {/* Scheduler Box */}
           <form
             onSubmit={handleScheduleClassSubmit}
@@ -977,14 +2236,106 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Time *
+                  American Time *
                 </label>
                 <input
                   type="time"
                   required
                   value={evTimeStr}
                   onChange={(e) => setEvTimeStr(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#071120] border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  American Timezone Anchor
+                </label>
+                <select
+                  value={evSourceTimezone}
+                  onChange={(e) => setEvSourceTimezone(e.target.value)}
                   className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#071120] border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white"
+                >
+                  {AMERICAN_TIMEZONE_OPTIONS.map((tz) => (
+                    <option key={tz.id} value={tz.id}>
+                      {tz.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Duration (min)
+                </label>
+                <input
+                  type="number"
+                  min={15}
+                  max={360}
+                  value={evDurationMinutes}
+                  onChange={(e) => setEvDurationMinutes(Number(e.target.value) || 90)}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-[#071120] border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white font-mono tabular-nums"
+                />
+              </div>
+            </div>
+
+            {evDateStr && evTimeStr && (() => {
+              const previewIso = zonedDateTimeToUtcIso(evDateStr, evTimeStr, evSourceTimezone);
+              const samples = [
+                { flag: 'US ET', tz: 'America/New_York' },
+                { flag: 'UK', tz: 'Europe/London' },
+                { flag: 'KSA', tz: 'Asia/Riyadh' },
+                { flag: 'Pakistan', tz: 'Asia/Karachi' },
+                { flag: 'India', tz: 'Asia/Kolkata' },
+              ];
+              return (
+                <div className="p-3 rounded-2xl bg-sky-50/80 dark:bg-[#071120] border border-sky-200 dark:border-[#00F2FE]/30 space-y-1.5">
+                  <div className="text-[10px] font-mono uppercase tracking-wider text-[#0284C7] dark:text-[#00F2FE] font-bold">
+                    Converted Time for Students Globally
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 text-[10px] font-mono">
+                    {samples.map((s) => {
+                      const fmt = formatToLocalTime(previewIso, evDayOfWeek, { targetTimezone: s.tz });
+                      return (
+                        <div key={s.tz} className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                          <div className="font-bold text-slate-800 dark:text-slate-200">{s.flag}</div>
+                          <div className="text-[#0284C7] dark:text-[#00F2FE] font-semibold">
+                            {fmt.localDayStr.slice(0, 3)} {fmt.localTimeStr}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
+
+            <div className="p-3 rounded-2xl bg-slate-50 dark:bg-[#071120] border border-slate-200 dark:border-slate-800 space-y-2">
+              <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                Zoom Link Sync (Optional — blank auto-generates Sanctuary room)
+              </div>
+              <input
+                type="url"
+                value={evZoomJoinUrl}
+                onChange={(e) => setEvZoomJoinUrl(e.target.value)}
+                placeholder="https://zoom.us/j/... (optional)"
+                className="w-full px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white font-mono"
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  value={evZoomMeetingId}
+                  onChange={(e) => setEvZoomMeetingId(e.target.value)}
+                  placeholder="Zoom ID (optional)"
+                  className="w-full px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white font-mono"
+                />
+                <input
+                  type="text"
+                  value={evZoomPasscode}
+                  onChange={(e) => setEvZoomPasscode(e.target.value)}
+                  placeholder="Passcode (optional)"
+                  className="w-full px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white font-mono"
                 />
               </div>
             </div>
@@ -1051,7 +2402,16 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4 max-h-[600px] overflow-y-auto pr-1">
               {customLiveEvents.map((ev) => {
-                const local = formatToLocalTime(ev.startUtc, ev.dayOfWeek);
+                const dual = formatScheduleWithUSReference({
+                  timeUtcOrIso: ev.startUtc,
+                  dayOfWeek: ev.dayOfWeek,
+                  dateStr: ev.dateStr,
+                  sourceTimezone: ev.sourceTimezone,
+                  sourceTime: ev.sourceTime,
+                  durationMinutes: ev.durationMinutes || 90,
+                  isLiveNow: ev.isLiveNow,
+                  targetTimezone: currentUser.timezone,
+                });
                 return (
                   <div
                     key={ev.id}
@@ -1062,12 +2422,18 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                         <span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 font-bold">
                           {ev.courseTitle || 'Academy Event'}
                         </span>
-                        {ev.isLiveNow && (
-                          <span className="inline-flex items-center gap-1 text-[10px] font-bold text-rose-500">
-                            <Radio className="w-3 h-3 animate-pulse" />
-                            LIVE
-                          </span>
-                        )}
+                        <span
+                          className={`inline-flex items-center gap-1 text-[10px] font-mono font-bold ${
+                            dual.windowStatus === 'live'
+                              ? 'text-rose-500'
+                              : dual.windowStatus === 'opening_soon'
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          {dual.windowStatus === 'live' && <Radio className="w-3 h-3 animate-pulse" />}
+                          {dual.countdownLabel}
+                        </span>
                       </div>
 
                       <h4 className="text-sm font-bold text-slate-900 dark:text-white">
@@ -1076,26 +2442,41 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                       <div className="text-xs text-emerald-700 dark:text-emerald-400 font-medium">
                         Instructor: {ev.instructorName || `${currentUser.firstName} ${currentUser.lastName}`}
                       </div>
-                      <div className="text-[11px] font-mono text-slate-600 dark:text-slate-300">
-                        {ev.dateStr || local.localDayStr} · {local.localTimeStr}
+                      <div className="text-[11px] font-mono text-slate-700 dark:text-slate-200">
+                        Your Time: {dual.localDayStr} · {ev.dateStr || dual.localDateStr} · {dual.localTimeStr} ({dual.studentTzShort})
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                        US Reference: {dual.usFormatted}
                       </div>
                       {ev.meetingId && (
                         <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-mono">
                           <span className="truncate text-slate-700 dark:text-slate-300">
                             ID: {ev.meetingId}
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => handleCopyInvite(ev.id, ev.meetingId!)}
-                            className="text-sky-600 dark:text-[#00F2FE] inline-flex items-center gap-1 ml-2 shrink-0"
-                            title="Copy invite URL"
-                          >
-                            {copiedId === ev.id ? (
-                              <Check className="w-3.5 h-3.5" />
-                            ) : (
-                              <Copy className="w-3.5 h-3.5" />
+                          <div className="flex items-center gap-2 ml-2 shrink-0">
+                            {ev.joinUrl && ev.joinUrl.startsWith('http') && (
+                              <a
+                                href={ev.joinUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-emerald-600 dark:text-emerald-400 underline text-[10px]"
+                              >
+                                Zoom
+                              </a>
                             )}
-                          </button>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyInvite(ev.id, ev.meetingId!, ev.joinUrl)}
+                              className="text-sky-600 dark:text-[#00F2FE] inline-flex items-center gap-1"
+                              title="Copy invite URL"
+                            >
+                              {copiedId === ev.id ? (
+                                <Check className="w-3.5 h-3.5" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          </div>
                         </div>
                       )}
                     </div>
@@ -1116,12 +2497,40 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                             meetingId: ev.meetingId || `DHA-${Date.now().toString().slice(-6)}`,
                             meetingPasscode: ev.meetingPasscode || '78699',
                             joinUrl: ev.joinUrl,
+                            timeUtcOrIso: ev.startUtc,
+                            dayOfWeek: ev.dayOfWeek,
+                            sourceTimezone: ev.sourceTimezone,
+                            sourceTime: ev.sourceTime,
                           })
                         }
                         className="flex-1 py-2 px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs inline-flex items-center justify-center gap-1.5"
                       >
                         <Video className="w-3.5 h-3.5" />
                         <span>Start Meeting (Host)</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSchedError(null);
+                          setEditingScheduleTarget({
+                            kind: 'event',
+                            eventId: ev.id,
+                            title: ev.title,
+                            dayOfWeek: ev.dayOfWeek || 'Saturday',
+                            dateStr: ev.dateStr || new Date(ev.startUtc).toISOString().slice(0, 10),
+                            sourceTime: ev.sourceTime || '19:00',
+                            sourceTimezone: ev.sourceTimezone || DEFAULT_AMERICAN_TIMEZONE,
+                            durationMinutes: ev.durationMinutes || 90,
+                            zoomJoinUrl: ev.joinUrl || '',
+                            zoomMeetingId: ev.meetingId || '',
+                            zoomPasscode: ev.meetingPasscode || '',
+                          });
+                        }}
+                        className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-sky-600"
+                        title="Edit US Time & Sync Zoom"
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5" />
                       </button>
 
                       {onDeleteEvent && (
@@ -1142,58 +2551,116 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
               {/* Also show Course Schedules */}
               {courses.flatMap((c) =>
                 (c.schedules || []).map((sch) => {
-                  const local = formatToLocalTime(sch.timeUtc, sch.dayOfWeek);
+                  const dual = formatScheduleWithUSReference({
+                    timeUtcOrIso: sch.timeUtc,
+                    dayOfWeek: sch.dayOfWeek,
+                    dateStr: sch.dateStr,
+                    sourceTimezone: sch.sourceTimezone,
+                    sourceTime: sch.sourceTime,
+                    durationMinutes: sch.durationMinutes || 90,
+                    isLiveNow: sch.isLiveNow,
+                    targetTimezone: currentUser.timezone,
+                  });
                   return (
                     <div
                       key={`${c.id}-${sch.id}`}
                       className="p-4 rounded-2xl bg-slate-50 dark:bg-[#071120] border border-slate-200 dark:border-slate-800 flex flex-col justify-between gap-3"
                     >
                       <div className="space-y-1.5">
-                        <span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-sky-500/15 text-sky-700 dark:text-[#00F2FE] font-bold">
-                          {c.code} Schedule
-                        </span>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-sky-500/15 text-sky-700 dark:text-[#00F2FE] font-bold">
+                            {c.code} Schedule
+                          </span>
+                          <span className="text-[10px] font-mono font-semibold text-slate-500 dark:text-slate-400">
+                            {dual.countdownLabel}
+                          </span>
+                        </div>
                         <h4 className="text-sm font-bold text-slate-900 dark:text-white">
                           {sch.title}
                         </h4>
                         <div className="text-xs text-emerald-700 dark:text-emerald-400 font-medium">
                           Instructor: {sch.instructorName || c.instructorName}
                         </div>
-                        <div className="text-[11px] font-mono text-slate-600 dark:text-slate-300">
-                          {sch.dateStr ? `${sch.dateStr} · ` : ''}
-                          {local.localDayStr} · {local.localTimeStr}
+                        <div className="text-[11px] font-mono text-slate-700 dark:text-slate-200">
+                          Your Time: {sch.dateStr ? `${sch.dateStr} · ` : ''}
+                          {dual.localDayStr} · {dual.localTimeStr} ({dual.studentTzShort})
                         </div>
-                        <div className="text-[11px] font-mono text-slate-400">
-                          Meeting ID: {sch.zoomMeetingId}
+                        <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                          US Reference: {dual.usFormatted}
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-400 flex items-center justify-between gap-2">
+                          <span>Meeting ID: {sch.zoomMeetingId}</span>
+                          {sch.zoomJoinUrl && sch.zoomJoinUrl.startsWith('http') && (
+                            <a
+                              href={sch.zoomJoinUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-emerald-600 dark:text-emerald-400 underline"
+                            >
+                              Zoom Link
+                            </a>
+                          )}
                         </div>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onStartMeeting({
-                            mode: 'host',
-                            title: sch.title,
-                            courseId: c.id,
-                            courseTitle: c.title,
-                            scheduleId: sch.id,
-                            instructorName:
-                              sch.instructorName ||
-                              `${currentUser.firstName} ${currentUser.lastName}`,
-                            meetingId: sch.zoomMeetingId,
-                            meetingPasscode: sch.zoomPasscode,
-                            joinUrl: sch.zoomJoinUrl,
-                          })
-                        }
-                        className="w-full py-2 px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs inline-flex items-center justify-center gap-1.5"
-                      >
-                        <Video className="w-3.5 h-3.5" />
-                        <span>Start Meeting (Host)</span>
-                      </button>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onStartMeeting({
+                              mode: 'host',
+                              title: sch.title,
+                              courseId: c.id,
+                              courseTitle: c.title,
+                              scheduleId: sch.id,
+                              instructorName:
+                                sch.instructorName ||
+                                `${currentUser.firstName} ${currentUser.lastName}`,
+                              meetingId: sch.zoomMeetingId,
+                              meetingPasscode: sch.zoomPasscode,
+                              joinUrl: sch.zoomJoinUrl,
+                              timeUtcOrIso: sch.timeUtc,
+                              dayOfWeek: sch.dayOfWeek,
+                              sourceTimezone: sch.sourceTimezone,
+                              sourceTime: sch.sourceTime,
+                            })
+                          }
+                          className="flex-1 py-2 px-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold text-xs inline-flex items-center justify-center gap-1.5"
+                        >
+                          <Video className="w-3.5 h-3.5" />
+                          <span>Start Meeting (Host)</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSchedError(null);
+                            setEditingScheduleTarget({
+                              kind: 'schedule',
+                              courseId: c.id,
+                              scheduleId: sch.id,
+                              title: sch.title,
+                              dayOfWeek: sch.dayOfWeek || 'Saturday',
+                              dateStr: sch.dateStr || '',
+                              sourceTime: sch.sourceTime || '18:00',
+                              sourceTimezone: sch.sourceTimezone || DEFAULT_AMERICAN_TIMEZONE,
+                              durationMinutes: sch.durationMinutes || 90,
+                              zoomJoinUrl: sch.zoomJoinUrl || '',
+                              zoomMeetingId: sch.zoomMeetingId || '',
+                              zoomPasscode: sch.zoomPasscode || '',
+                            });
+                          }}
+                          className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-sky-600"
+                          title="Edit US Time & Sync Zoom"
+                        >
+                          <SlidersHorizontal className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
                   );
                 })
               )}
             </div>
+          </div>
           </div>
         </div>
       )}
@@ -1214,23 +2681,41 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                   Teaser &amp; Lecture automatically join cleanly; optional PDF is downloadable by enrolled students.
                 </p>
               </div>
-              <select
-                value={recCourseId}
-                onChange={(e) => setRecCourseId(e.target.value)}
-                className="px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-[#071120] border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white"
-              >
-                {courses.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.code} — {c.title}
-                  </option>
-                ))}
-              </select>
+              {courses.length > 0 ? (
+                <select
+                  value={effectiveRecCourseId}
+                  onChange={(e) => {
+                    setRecCourseId(e.target.value);
+                    setPreviewRecId(null);
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-[#071120] border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white"
+                >
+                  {courses.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.code} — {c.title}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <span className="px-3 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-600/40 text-xs text-amber-800 dark:text-amber-200">
+                  Create a course first before uploading recordings
+                </span>
+              )}
             </div>
 
             {recSuccess && (
-              <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-500/40 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 shrink-0" />
-                <span>{recSuccess}</span>
+              <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-500/40 text-xs text-emerald-700 dark:text-emerald-300 flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{recSuccess}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setRecSuccess(null)}
+                  className="text-[11px] font-semibold underline shrink-0"
+                >
+                  Dismiss
+                </button>
               </div>
             )}
             {recError && (
@@ -1286,7 +2771,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                       type="file"
                       accept="image/jpeg,image/png,image/webp,image/svg+xml"
                       onChange={handleThumbUpload}
-                      disabled={thumbPct !== null}
+                      disabled={thumbPct !== null || !effectiveRecCourseId}
                       className="hidden"
                     />
                   </label>
@@ -1295,8 +2780,29 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                   type="text"
                   value={recThumbnailUrl}
                   onChange={(e) => setRecThumbnailUrl(e.target.value)}
+                  placeholder="Upload image or paste URL"
                   className="w-full px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-800 dark:text-slate-200"
                 />
+                {recThumbnailUrl && recThumbnailUrl !== 'fallback://course' && (
+                  <div className="relative w-full h-24 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700">
+                    <img
+                      src={resolveMediaSrc(recThumbnailUrl, 'course')}
+                      alt="Thumbnail preview"
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRecThumbnailUrl('fallback://course');
+                        setRecThumbnailStoragePath('');
+                      }}
+                      className="absolute top-1.5 right-1.5 px-2 py-0.5 rounded bg-black/75 text-white text-[10px]"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                )}
               </div>
 
               {/* Step 2: Teaser MP4 */}
@@ -1316,18 +2822,37 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                       type="file"
                       accept="video/mp4,.mp4"
                       onChange={handleTeaserUpload}
-                      disabled={teaserPct !== null}
+                      disabled={teaserPct !== null || !effectiveRecCourseId}
                       className="hidden"
                     />
                   </label>
                 </div>
-                <input
-                  type="text"
-                  value={recTeaserStoragePath || recTeaserUrl}
-                  onChange={(e) => setRecTeaserUrl(e.target.value)}
-                  placeholder="Optional teaser stream URL"
-                  className="w-full px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-800 dark:text-slate-200"
-                />
+                {recTeaserStoragePath || recTeaserUrl.startsWith('/api/') ? (
+                  <div className="p-2 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-500/40 flex items-center justify-between gap-2 text-[11px] font-mono text-emerald-800 dark:text-emerald-200">
+                    <span className="truncate">Teaser Ready (MP4)</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRecTeaserStoragePath('');
+                        setRecTeaserUrl('');
+                      }}
+                      className="text-rose-600 dark:text-rose-300 hover:underline shrink-0 text-[10px]"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                ) : (
+                  <input
+                    type="text"
+                    value={recTeaserUrl}
+                    onChange={(e) => {
+                      setRecTeaserStoragePath('');
+                      setRecTeaserUrl(e.target.value);
+                    }}
+                    placeholder="Optional teaser stream URL"
+                    className="w-full px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-800 dark:text-slate-200"
+                  />
+                )}
               </div>
 
               {/* Step 3: Full Lecture MP4 */}
@@ -1347,18 +2872,39 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                       type="file"
                       accept="video/mp4,.mp4"
                       onChange={handleLectureUpload}
-                      disabled={videoPct !== null}
+                      disabled={videoPct !== null || !effectiveRecCourseId}
                       className="hidden"
                     />
                   </label>
                 </div>
-                <input
-                  type="text"
-                  value={recStoragePath || recVideoUrl}
-                  onChange={(e) => setRecVideoUrl(e.target.value)}
-                  placeholder="Upload MP4 above or paste URL"
-                  className="w-full px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-800 dark:text-slate-200"
-                />
+                {recStoragePath || recVideoUrl.startsWith('/api/') ? (
+                  <div className="p-2 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-500/40 flex items-center justify-between gap-2 text-[11px] font-mono text-emerald-800 dark:text-emerald-200">
+                    <span className="truncate">Lecture Ready ({recFileSize || 'MP4'})</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRecStoragePath('');
+                        setRecVideoUrl('');
+                        setRecFileSize('');
+                      }}
+                      className="text-rose-600 dark:text-rose-300 hover:underline shrink-0 text-[10px]"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                ) : (
+                  <input
+                    type="text"
+                    required={!recStoragePath && !recTeaserUrl && !recTeaserStoragePath}
+                    value={recVideoUrl}
+                    onChange={(e) => {
+                      setRecStoragePath('');
+                      setRecVideoUrl(e.target.value);
+                    }}
+                    placeholder="Upload MP4 above or paste URL"
+                    className="w-full px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-mono text-slate-800 dark:text-slate-200"
+                  />
+                )}
               </div>
 
               {/* Step 4: Optional Supplementary Materials PDF */}
@@ -1384,11 +2930,26 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                     />
                   </label>
                 </div>
-                <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
-                  {recPdfName
-                    ? `Attached PDF: ${recPdfName}`
-                    : 'Optional study notes or slides (.pdf) downloadable by enrolled students.'}
-                </div>
+                {recPdfUrl ? (
+                  <div className="p-2 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-500/40 flex items-center justify-between gap-2 text-[11px] font-mono text-emerald-800 dark:text-emerald-200">
+                    <span className="truncate">{recPdfName || 'Supplementary.pdf'}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRecPdfUrl('');
+                        setRecPdfName('');
+                        setRecPdfStoragePath('');
+                      }}
+                      className="text-rose-600 dark:text-rose-300 hover:underline shrink-0 text-[10px]"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ) : (
+                  <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                    Optional study notes or slides (.pdf) downloadable by enrolled students.
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1414,6 +2975,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                 type="submit"
                 disabled={
                   recSubmitting ||
+                  !effectiveRecCourseId ||
                   pdfUploading ||
                   thumbPct !== null ||
                   teaserPct !== null ||
@@ -1427,68 +2989,149 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
             </div>
           </form>
 
+          <PendingRecordingsBox
+            courses={courses}
+            onUpdateRecording={onUpdateRecording}
+            onDeleteRecording={onDeleteRecording}
+            viewerEmail={currentUser.email}
+            customLogoUrl={customLogoUrl}
+          />
+
           {/* Existing Recordings Grid */}
           {activeRecCourse && (
             <div className="p-6 rounded-3xl bg-white dark:bg-[#0B192C] border border-slate-200 dark:border-slate-800 space-y-4 shadow-sm">
               <div className="flex items-center justify-between">
                 <h4 className="text-sm font-bold text-slate-900 dark:text-white">
-                  Saved Lectures in {activeRecCourse.code} ({activeRecCourse.videoArchives.length})
+                  Published Lectures in {activeRecCourse.code} ({(activeRecCourse.videoArchives || []).filter((r) => r.approvalStatus !== 'pending').length})
                 </h4>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {activeRecCourse.videoArchives.map((rec) => (
-                  <div
-                    key={rec.id}
-                    className="p-4 rounded-2xl bg-slate-50 dark:bg-[#071120] border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3"
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <img
-                        src={resolveMediaSrc(rec.thumbnailUrl || activeRecCourse.thumbnail, 'course')}
-                        alt={rec.title}
-                        referrerPolicy="no-referrer"
-                        className="w-20 h-12 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0"
-                      />
-                      <div className="min-w-0">
-                        <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                          {rec.title}
+              {previewRecId &&
+                activeRecCourse.videoArchives?.some((r) => r.id === previewRecId) && (() => {
+                  const previewRec = activeRecCourse.videoArchives.find(
+                    (r) => r.id === previewRecId
+                  )!;
+                  return (
+                    <div className="p-4 rounded-2xl bg-slate-50 dark:bg-[#071120] border border-sky-300 dark:border-[#00F2FE]/40 space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                          <Play className="w-3.5 h-3.5 text-sky-600 dark:text-[#00F2FE]" />
+                          <span>Playback Preview: {previewRec.title}</span>
                         </div>
-                        <div className="text-[11px] font-mono text-slate-500">
-                          {rec.duration} · {rec.isOrientation ? 'Orientation' : 'Private'}
-                          {rec.supplementaryPdfUrl ? ' · PDF Attached' : ''}
-                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setPreviewRecId(null)}
+                          className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200"
+                        >
+                          Close Preview
+                        </button>
+                      </div>
+                      <div className="max-w-2xl">
+                        <ProtectedVideoPlayer
+                          courseId={activeRecCourse.id}
+                          recording={previewRec}
+                          isEnrolled={true}
+                          isAdmin={currentUser.role === 'admin'}
+                          isStaff={true}
+                          viewerEmail={currentUser.email}
+                          customLogoUrl={customLogoUrl}
+                          fallbackThumbnail={activeRecCourse.thumbnail}
+                          onEnroll={() => {}}
+                        />
                       </div>
                     </div>
+                  );
+                })()}
 
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {onUpdateRecording && (
+              {(activeRecCourse.videoArchives || []).filter((r) => r.approvalStatus !== 'pending').length > 0 ? (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {(activeRecCourse.videoArchives || [])
+                    .filter((r) => r.approvalStatus !== 'pending')
+                    .map((rec) => (
+                    <div
+                      key={rec.id}
+                      className="p-4 rounded-2xl bg-slate-50 dark:bg-[#071120] border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
                         <button
                           type="button"
                           onClick={() =>
-                            void onUpdateRecording(activeRecCourse.id, rec.id, {
-                              isOrientation: !rec.isOrientation,
-                            })
+                            setPreviewRecId((prev) => (prev === rec.id ? null : rec.id))
                           }
-                          className="p-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300"
-                          title="Toggle Orientation/Private"
+                          className="relative w-20 h-12 rounded-lg overflow-hidden border border-slate-200 dark:border-slate-700 shrink-0 bg-slate-950"
+                          title="Play / Preview Lecture"
                         >
-                          <Play className="w-3.5 h-3.5" />
+                          <img
+                            src={resolveMediaSrc(rec.thumbnailUrl || activeRecCourse.thumbnail, 'course')}
+                            alt={rec.title}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                          <div className="absolute inset-0 bg-black/30 flex items-center justify-center">
+                            <Play className="w-3.5 h-3.5 text-white fill-white" />
+                          </div>
                         </button>
-                      )}
-                      {onDeleteRecording && (
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                            {rec.title}
+                          </div>
+                          <div className="text-[11px] font-mono text-slate-500">
+                            {rec.duration} · {rec.isOrientation ? 'Public Orientation' : 'Private Cohort'}
+                            {(rec.teaserUrl || rec.teaserStoragePath) ? ' · Teaser' : ''}
+                            {rec.supplementaryPdfUrl ? ' · PDF' : ''}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
                         <button
                           type="button"
-                          onClick={() => void onDeleteRecording(activeRecCourse.id, rec.id)}
-                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500"
-                          title="Delete recording"
+                          onClick={() =>
+                            setPreviewRecId((prev) => (prev === rec.id ? null : rec.id))
+                          }
+                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border whitespace-nowrap inline-flex items-center gap-1 ${
+                            previewRecId === rec.id
+                              ? 'bg-[#00F2FE] text-slate-950 border-[#00F2FE]'
+                              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-sky-600 dark:text-[#00F2FE]'
+                          }`}
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          <Play className="w-3 h-3" />
+                          <span>{previewRecId === rec.id ? 'Hide' : 'Play'}</span>
                         </button>
-                      )}
+
+                        {onUpdateRecording && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void onUpdateRecording(activeRecCourse.id, rec.id, {
+                                isOrientation: !rec.isOrientation,
+                              })
+                            }
+                            className="px-2 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[10px] font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap"
+                            title="Toggle Orientation/Private"
+                          >
+                            {rec.isOrientation ? 'Make Private' : 'Make Public'}
+                          </button>
+                        )}
+                        {onDeleteRecording && (
+                          <button
+                            type="button"
+                            onClick={() => void onDeleteRecording(activeRecCourse.id, rec.id)}
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500"
+                            title="Delete recording"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="p-6 text-center rounded-2xl bg-slate-50 dark:bg-[#071120] border border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
+                  No lecture recordings uploaded for this course yet. Use the 4-step studio above to publish one.
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1583,18 +3226,57 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                           Deadline: {formatToLocalTime(c.enrollmentDeadlineUtc).localTimeStr}
                         </div>
                       )}
+                      {(() => {
+                        const primary = c.schedules?.[0];
+                        const courseZoomUrl =
+                          c.zoomLink && /^https?:\/\//i.test(c.zoomLink)
+                            ? c.zoomLink
+                            : primary?.zoomJoinUrl && /^https?:\/\//i.test(primary.zoomJoinUrl)
+                            ? primary.zoomJoinUrl
+                            : '';
+                        return (
+                          <div className="p-2 rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 text-[11px] font-mono flex items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300 truncate">
+                              <Video className="w-3.5 h-3.5 text-[#0284C7] dark:text-[#00F2FE] shrink-0" />
+                              {courseZoomUrl
+                                ? `Zoom Linked${primary?.dayOfWeek ? ` · ${primary.dayOfWeek}` : ''}`
+                                : primary
+                                ? `Room ${primary.zoomMeetingId}`
+                                : 'No Zoom Meeting Linked'}
+                            </span>
+                            {courseZoomUrl && (
+                              <a
+                                href={courseZoomUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-emerald-600 dark:text-emerald-400 underline shrink-0"
+                              >
+                                Open Zoom
+                              </a>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   </div>
 
                   <div className="p-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-3">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => openCourseClassMeetingEditor(c)}
+                        className="inline-flex items-center gap-1 text-xs font-bold text-[#0284C7] dark:text-[#00F2FE] hover:underline whitespace-nowrap"
+                      >
+                        <Video className="w-3.5 h-3.5" />
+                        <span>Class Meeting</span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
                           setRecCourseId(c.id);
                           setActiveTab('recordings');
                         }}
-                        className="text-xs font-semibold text-sky-700 dark:text-[#00F2FE] hover:underline whitespace-nowrap"
+                        className="text-xs font-semibold text-slate-700 dark:text-slate-300 hover:underline whitespace-nowrap"
                       >
                         Upload Lecture
                       </button>
@@ -1604,7 +3286,7 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
                         className="inline-flex items-center gap-1 text-xs font-semibold text-amber-600 dark:text-amber-300 hover:underline whitespace-nowrap"
                       >
                         <SlidersHorizontal className="w-3 h-3" />
-                        <span>Set Limits</span>
+                        <span>Edit Info &amp; Limits</span>
                       </button>
                     </div>
                     {onSelectCourse && (
@@ -1676,285 +3358,6 @@ export const TeacherPortal: React.FC<TeacherPortalProps> = ({
         </div>
       )}
       </div>
-
-      {/* INSTRUCTOR EDIT STUDENT & TIME LIMITS MODAL */}
-      {editingCourse && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
-          <div className="w-full max-w-lg rounded-3xl bg-white dark:bg-[#0A192F] border border-slate-200 dark:border-slate-700 p-6 space-y-4 text-slate-900 dark:text-slate-100">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <div className="text-[11px] font-mono uppercase text-[#0284C7] dark:text-[#00F2FE]">
-                  {editingCourse.code} · Instructor Course Limits
-                </div>
-                <h4 className="text-lg font-bold text-slate-900 dark:text-white mt-0.5">
-                  {editingCourse.title}
-                </h4>
-              </div>
-              <button
-                type="button"
-                onClick={() => setEditingCourse(null)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-900 dark:hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleSaveInstructorCourseLimits} className="space-y-4 text-xs">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Student Limit (Max Seats)
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={5000}
-                    required
-                    value={eMaxSpots}
-                    onChange={(e) => setEMaxSpots(Number(e.target.value))}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white tabular-nums"
-                  />
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Course Duration / Time Limit
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={eDurationLabel}
-                    onChange={(e) => setEDurationLabel(e.target.value)}
-                    placeholder="e.g. 12 Weeks · 90 min/wk"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
-                  />
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Enrollment Time Limit / Cutoff
-                  </label>
-                  <input
-                    type="datetime-local"
-                    value={eDeadlineLocal}
-                    onChange={(e) => setEDeadlineLocal(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white tabular-nums"
-                  />
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Enrollment Status
-                  </label>
-                  <select
-                    value={eStatus}
-                    onChange={(e) => setEStatus(e.target.value as Course['status'])}
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
-                  >
-                    <option value="Open for Enrollment">Open for Enrollment</option>
-                    <option value="Active">Active</option>
-                    <option value="Coming Soon">Coming Soon</option>
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Total Scheduled Lectures
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={1000}
-                  value={eLectures}
-                  onChange={(e) => setELectures(Number(e.target.value))}
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white tabular-nums"
-                />
-              </div>
-
-              {eError && (
-                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/70 border border-rose-200 dark:border-rose-500/40 text-rose-700 dark:text-rose-200">
-                  {eError}
-                </div>
-              )}
-
-              <div className="flex items-center justify-end gap-3 pt-2 border-t border-slate-200 dark:border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => setEditingCourse(null)}
-                  className="px-4 py-2 rounded-xl text-xs text-slate-600 dark:text-slate-300"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={eBusy}
-                  className="px-5 py-2 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 disabled:opacity-50"
-                >
-                  {eBusy ? 'Saving...' : 'Save Limits'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* INSTRUCTOR CREATE COURSE MODAL */}
-      {showCreateCourseModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
-          <div className="w-full max-w-lg rounded-3xl bg-white dark:bg-[#0A192F] border border-slate-200 dark:border-slate-700 p-6 space-y-4 text-slate-900 dark:text-slate-100 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <div className="text-[11px] font-mono uppercase text-[#0284C7] dark:text-[#00F2FE]">
-                  Faculty Course Publisher · Free ($0)
-                </div>
-                <h4 className="text-lg font-bold text-slate-900 dark:text-white mt-0.5">
-                  Create New Course Cohort
-                </h4>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowCreateCourseModal(false)}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-900 dark:hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleCreateInstructorCourse} className="space-y-3.5 text-xs">
-              <div className="grid grid-cols-3 gap-3">
-                <div className="col-span-2">
-                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Course Title <span className="text-rose-500">*</span>
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={cTitle}
-                    onChange={(e) => setCTitle(e.target.value)}
-                    placeholder="e.g. Seerah: Deep Understanding"
-                    className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
-                  />
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Course Code
-                  </label>
-                  <input
-                    type="text"
-                    value={cCode}
-                    onChange={(e) => setCCode(e.target.value)}
-                    placeholder="DHA-SRH2"
-                    className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Course Explanation &amp; Syllabus Overview <span className="text-rose-500">*</span>
-                </label>
-                <textarea
-                  rows={3}
-                  required
-                  value={cDesc}
-                  onChange={(e) => setCDesc(e.target.value)}
-                  placeholder="Describe what students will learn, methodology, and key texts..."
-                  className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Level
-                  </label>
-                  <select
-                    value={cLevel}
-                    onChange={(e) => setCLevel(e.target.value as Course['level'])}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
-                  >
-                    <option value="Beginner">Beginner</option>
-                    <option value="Intermediate">Intermediate</option>
-                    <option value="Advanced">Advanced</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Total Lectures
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    value={cLectures}
-                    onChange={(e) => setCLectures(Number(e.target.value))}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white tabular-nums"
-                  />
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Student Limit
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={5000}
-                    value={cMaxSpots}
-                    onChange={(e) => setCMaxSpots(Number(e.target.value))}
-                    className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white tabular-nums"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Duration (Time Span)
-                  </label>
-                  <input
-                    type="text"
-                    value={cDurationLabel}
-                    onChange={(e) => setCDurationLabel(e.target.value)}
-                    placeholder="e.g. 12 Weeks"
-                    className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
-                  />
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Registration Cutoff (Optional)
-                  </label>
-                  <input
-                    type="datetime-local"
-                    value={cDeadlineLocal}
-                    onChange={(e) => setCDeadlineLocal(e.target.value)}
-                    className="w-full px-3.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white tabular-nums"
-                  />
-                </div>
-              </div>
-
-              {cError && (
-                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/70 border border-rose-200 dark:border-rose-500/40 text-rose-700 dark:text-rose-200">
-                  {cError}
-                </div>
-              )}
-
-              <div className="flex items-center justify-end gap-3 pt-2 border-t border-slate-200 dark:border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => setShowCreateCourseModal(false)}
-                  className="px-4 py-2 rounded-xl text-xs text-slate-600 dark:text-slate-300"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={cBusy}
-                  className="px-5 py-2 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 disabled:opacity-50"
-                >
-                  {cBusy ? 'Publishing...' : 'Publish Free Course'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

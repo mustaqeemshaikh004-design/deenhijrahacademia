@@ -239,6 +239,11 @@
           "maxLength": 2048,
           "description": "Cover thumbnail URL"
         },
+        "zoomLink": {
+          "type": "string",
+          "maxLength": 2048,
+          "description": "Per-course Zoom meeting join URL"
+        },
         "totalLectures": {
           "type": "number",
           "description": "Planned number of lectures"
@@ -1224,6 +1229,97 @@
         }
       },
       "required": ["id", "instructorId", "instructorName", "authorId", "authorName", "authorGender", "rating", "comment", "isVerifiedStudent", "isPublished", "createdAt", "updatedAt"]
+    },
+    "LibraryResource": {
+      "title": "LibraryResource",
+      "description": "Curated academic library resource: video playlist, uploaded MP4 lecture recording, or in-website book/PDF study text",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique library resource document ID"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Resource title"
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 3000,
+          "description": "Resource summary or scholastic notes"
+        },
+        "resourceKind": {
+          "type": "string",
+          "enum": ["playlist", "recording", "book"],
+          "description": "Type of library item: video playlist, MP4 recording, or book/PDF"
+        },
+        "mediaUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "description": "Primary source URL or Firebase/server stream URL"
+        },
+        "embedUrl": {
+          "type": "string",
+          "maxLength": 2048,
+          "description": "Normalized in-website player or document reader embed URL"
+        },
+        "storagePath": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Optional Firebase Storage bucket object path"
+        },
+        "thumbnailUrl": {
+          "type": "string",
+          "maxLength": 2048,
+          "description": "Cover thumbnail image URL"
+        },
+        "authorOrSpeaker": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Author, scholar, or series speaker name"
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Subject track or discipline"
+        },
+        "durationOrPages": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Duration label or book length/edition"
+        },
+        "courseId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional associated course ID"
+        },
+        "isPublished": {
+          "type": "boolean",
+          "description": "Whether the library item is publicly visible"
+        },
+        "uploadedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of uploading administrator or faculty steward"
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "Creation server timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "Update server timestamp"
+        }
+      },
+      "required": ["id", "title", "description", "resourceKind", "mediaUrl", "embedUrl", "storagePath", "thumbnailUrl", "authorOrSpeaker", "category", "durationOrPages", "courseId", "isPublished", "uploadedBy", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -1302,6 +1398,10 @@
     "/instructorReviews/{reviewId}": {
       "schema": { "$ref": "InstructorReview" },
       "description": "Publicly readable, author-owned student ratings and reviews for faculty instructors"
+    },
+    "/libraryResources/{resourceId}": {
+      "schema": { "$ref": "LibraryResource" },
+      "description": "Publicly readable academic library resources (playlists, uploaded MP4 recordings, and in-website books)"
     }
   }
 }

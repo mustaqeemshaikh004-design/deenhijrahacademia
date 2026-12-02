@@ -192,3 +192,60 @@ export function saveCompletedModuleIds(
   }
   return unique;
 }
+
+export function getEffectiveCompletedModuleIds(
+  course: Pick<Course, 'id' | 'title' | 'instructorName' | 'enrollmentDeadlineUtc' | 'modules' | 'assignments'>,
+  localCompletedIds: string[],
+  courseSubmissions: Array<{ courseId: string; assessmentId: string }>
+): string[] {
+  const modules = Array.isArray(course.modules) ? course.modules : [];
+  if (modules.length === 0) return [];
+  const localSet = new Set(localCompletedIds);
+  const matchedSubmissions = new Set(
+    courseSubmissions
+      .filter((s) => s.courseId === course.id)
+      .map((s) => s.assessmentId)
+  );
+
+  return modules
+    .filter((mod, idx) => {
+      if (localSet.has(mod.id)) return true;
+      const moduleQuiz = findQuizForModule(course as Course, mod, idx);
+      return matchedSubmissions.has(moduleQuiz.id);
+    })
+    .map((m) => m.id);
+}
+
+export interface CourseModuleCompletionStatus {
+  completedIds: string[];
+  completedCount: number;
+  totalCount: number;
+  percent: number;
+  allModulesCompleted: boolean;
+}
+
+export function getCourseModuleProgress(
+  course: Pick<Course, 'id' | 'title' | 'instructorName' | 'enrollmentDeadlineUtc' | 'modules' | 'assignments'>,
+  localCompletedIds: string[],
+  courseSubmissions: Array<{ courseId: string; assessmentId: string }>
+): CourseModuleCompletionStatus {
+  const modules = Array.isArray(course.modules) ? course.modules : [];
+  const totalCount = modules.length;
+  const completedIds = getEffectiveCompletedModuleIds(
+    course,
+    localCompletedIds,
+    courseSubmissions
+  );
+  const completedCount = completedIds.length;
+  const percent = totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0;
+  const allModulesCompleted = totalCount > 0 && completedCount >= totalCount;
+
+  return {
+    completedIds,
+    completedCount,
+    totalCount,
+    percent,
+    allModulesCompleted,
+  };
+}
+

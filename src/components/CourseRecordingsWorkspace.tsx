@@ -36,10 +36,12 @@ export const CourseRecordingsWorkspace: React.FC<CourseRecordingsWorkspaceProps>
   onDeleteRecording,
   canManage = false,
 }) => {
-  const recordings = course.videoArchives || [];
+  const hasStaffPrivileges = Boolean(isAdmin || isStaff);
+  const recordings = (course.videoArchives || []).filter(
+    (r) => hasStaffPrivileges || r.approvalStatus !== 'pending'
+  );
   const orientationLectures = recordings.filter((r) => Boolean(r.isOrientation));
   const cohortLectures = recordings.filter((r) => !r.isOrientation);
-  const hasStaffPrivileges = Boolean(isAdmin || isStaff);
 
   const pickDefaultRecording = (): CompletedVideoArchive | null => {
     if (orientationLectures.length > 0) return orientationLectures[0];
@@ -106,7 +108,7 @@ export const CourseRecordingsWorkspace: React.FC<CourseRecordingsWorkspaceProps>
         {/* Mini Thumbnail with Lock / Play State */}
         <div className="relative w-20 aspect-video rounded-lg overflow-hidden bg-slate-900 shrink-0 border border-slate-200 dark:border-slate-800">
           <img
-            src={resolveMediaSrc(rec.thumbnailUrl, 'course')}
+            src={resolveMediaSrc(rec.thumbnailUrl || course.thumbnail, 'course')}
             alt={rec.title}
             referrerPolicy="no-referrer"
             className={`w-full h-full object-cover ${!unlocked ? 'brightness-50 blur-[1px]' : 'brightness-90'}`}
@@ -218,6 +220,7 @@ export const CourseRecordingsWorkspace: React.FC<CourseRecordingsWorkspaceProps>
                 isStaff={isStaff}
                 viewerEmail={viewerEmail}
                 customLogoUrl={customLogoUrl}
+                fallbackThumbnail={course.thumbnail}
                 onEnroll={onEnroll}
                 canManage={canManage}
                 onDelete={

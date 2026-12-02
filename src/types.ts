@@ -11,6 +11,8 @@ export interface User {
   avatarUrl?: string;
   avatarStoragePath?: string;
   timezone?: string;
+  country?: string;
+  city?: string;
   preferredTheme?: 'dark' | 'light';
   readNotificationIds?: string[];
   hasCustomPassword?: boolean;
@@ -36,7 +38,9 @@ export interface LiveSchedule {
   title: string;
   dateStr?: string; // YYYY-MM-DD
   dayOfWeek: string;
-  timeUtc: string; // ISO or "14:00" UTC format
+  timeUtc: string; // ISO or "14:00" UTC format (or anchor HH:mm if paired with sourceTimezone)
+  sourceTimezone?: string; // e.g. 'America/New_York'
+  sourceTime?: string; // e.g. '19:00' in sourceTimezone
   durationMinutes: number;
   instructorId?: string;
   instructorName?: string;
@@ -62,12 +66,16 @@ export interface CompletedVideoArchive {
   supplementaryPdfUrl?: string;
   supplementaryPdfName?: string;
   supplementaryPdfStoragePath?: string;
-  mimeType?: 'video/mp4';
+  mimeType?: 'video/mp4' | 'video/webm';
   nonDownloadable?: boolean;
   nonShareable?: boolean;
   isOrientation?: boolean;
   locked?: boolean;
   syncedFromZoomWebhook: boolean;
+  approvalStatus?: 'pending' | 'approved';
+  sourceMeetingTitle?: string;
+  uploadedByRole?: 'admin' | 'teacher' | 'zoom_webhook' | 'live_session';
+  meetingId?: string;
   fileSize: string;
 }
 
@@ -81,6 +89,7 @@ export interface EnrollmentIntakePayload {
   gender: UserGender;
   country?: string;
   city?: string;
+  timezone?: string;
   educationBackground?: string;
   preferredLanguage?: 'English' | 'Urdu' | 'Hindi' | 'Bi-lingual' | 'Kashmiri';
   motivation?: string;
@@ -187,6 +196,7 @@ export interface Course {
   status: CourseStatus;
   level: CourseLevel;
   thumbnail: string;
+  zoomLink?: string;
   modules: CourseModule[];
   schedules: LiveSchedule[];
   videoArchives: CompletedVideoArchive[];
@@ -197,6 +207,17 @@ export interface Course {
   maxSpots?: number;
   durationLabel?: string;
   enrollmentDeadlineUtc?: string;
+  subtitle?: string;
+  extendedOverview?: string;
+  outcomes?: string[];
+  prerequisites?: string[];
+  targetAudience?: string;
+  textbooksAndSources?: string[];
+  certificationPolicy?: string;
+  language?: string;
+  tuitionLabel?: string;
+  tuitionNote?: string;
+  scheduleSummary?: string;
 }
 
 export interface PostComment {
@@ -268,6 +289,9 @@ export interface CalendarEvent {
   dateStr?: string;
   dayOfWeek?: string;
   timeUtc?: string;
+  sourceTimezone?: string;
+  sourceTime?: string;
+  durationMinutes?: number;
   instructorId?: string;
   instructorName?: string;
   meetingId?: string;
@@ -392,4 +416,26 @@ export interface InstructorReview {
   createdAt: string;
   updatedAt: string;
 }
+
+export type LibraryResourceKind = 'playlist' | 'recording' | 'book';
+
+export interface LibraryResource {
+  id: string;
+  title: string;
+  description: string;
+  resourceKind: LibraryResourceKind;
+  mediaUrl: string;
+  embedUrl: string;
+  storagePath?: string;
+  thumbnailUrl: string;
+  authorOrSpeaker: string;
+  category: string;
+  durationOrPages: string;
+  courseId?: string;
+  isPublished: boolean;
+  uploadedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 

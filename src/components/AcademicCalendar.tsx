@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
-import { Calendar as CalendarIcon, Clock, Video, Award, Globe, Pin, Trash2, MapPin, Download } from 'lucide-react';
+import { Calendar as CalendarIcon, Clock, Video, Award, Globe, Pin, Trash2, MapPin, Download, ExternalLink } from 'lucide-react';
 import type { CalendarEvent, Course } from '../types';
-import { formatToLocalTime, getUserTimezoneShort } from '../utils/timezone';
+import { formatScheduleWithUSReference, getUserTimezoneShort } from '../utils/timezone';
 import { resolveMediaSrc } from '../assets/fallbacks';
 import { downloadEventAsIcs } from '../utils/icsCalendar';
 
@@ -96,8 +96,17 @@ export const AcademicCalendar: React.FC<AcademicCalendarProps> = ({
       <div className="space-y-3">
         {filteredEvents.length > 0 ? (
           filteredEvents.map((ev) => {
-            const timeObj = formatToLocalTime(ev.startUtc);
+            const dual = formatScheduleWithUSReference({
+              timeUtcOrIso: ev.startUtc,
+              dayOfWeek: ev.dayOfWeek,
+              dateStr: ev.dateStr,
+              sourceTimezone: ev.sourceTimezone,
+              sourceTime: ev.sourceTime,
+              durationMinutes: ev.durationMinutes || 90,
+              isLiveNow: ev.isLiveNow,
+            });
             const course = courses.find((c) => c.id === ev.courseId);
+            const hasExtZoom = Boolean(ev.joinUrl && ev.joinUrl.startsWith('http'));
 
             return (
               <div
@@ -141,6 +150,22 @@ export const AcademicCalendar: React.FC<AcademicCalendarProps> = ({
                       <span className="font-mono uppercase tracking-wider text-[11px]">
                         {ev.type.replace('_', ' ')}
                       </span>
+                      {(ev.type === 'lecture' || ev.type === 'event' || ev.meetingId) && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span
+                            className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold ${
+                              dual.windowStatus === 'live'
+                                ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                                : dual.windowStatus === 'opening_soon'
+                                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            {dual.countdownLabel}
+                          </span>
+                        </>
+                      )}
                       {ev.pinnedToBoard && !ev.isDerived && (
                         <>
                           <span aria-hidden="true">·</span>
@@ -173,14 +198,19 @@ export const AcademicCalendar: React.FC<AcademicCalendarProps> = ({
                     )}
                     <div className="text-xs text-slate-500 dark:text-slate-400 font-mono mt-1.5 flex flex-wrap items-center gap-2 tabular-nums">
                       <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      <span className="text-slate-900 dark:text-white font-semibold">{timeObj.localTimeStr}</span>
-                      <span>({ev.dateStr ? `${ev.dateStr} · ` : ''}{timeObj.localDayStr})</span>
+                      <span className="text-[#0284C7] dark:text-[#00F2FE] font-bold">
+                        Your Time: {dual.localDayStr} ({ev.dateStr || dual.localDateStr}) · {dual.localTimeStr}
+                      </span>
+                      <span>({dual.studentTzShort})</span>
                       {ev.instructorName && (
                         <span className="text-emerald-600 dark:text-emerald-400 font-sans font-semibold">
                           · Instructor: {ev.instructorName}
                         </span>
                       )}
-                      <span>· {timeObj.diffNote}</span>
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                      US Reference: {dual.usFormatted}
+                      {ev.meetingId ? ` · Room: ${ev.meetingId}` : ''}
                     </div>
                   </div>
                 </div>
@@ -197,6 +227,18 @@ export const AcademicCalendar: React.FC<AcademicCalendarProps> = ({
                     </button>
                   )}
 
+                  {hasExtZoom && (
+                    <a
+                      href={ev.joinUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-3 py-1.5 rounded-xl bg-sky-50 dark:bg-slate-800 border border-sky-200 dark:border-slate-700 text-[#0284C7] dark:text-[#00F2FE] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Zoom Link</span>
+                    </a>
+                  )}
+
                   {ev.meetingId && onJoinEventMeeting && (
                     <button
                       type="button"
@@ -204,7 +246,7 @@ export const AcademicCalendar: React.FC<AcademicCalendarProps> = ({
                       className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-[#00F2FE] to-[#10B981] text-slate-950 text-xs font-bold transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5"
                     >
                       <Video className="w-3.5 h-3.5" />
-                      Join Meeting
+                      <span>{dual.isLiveOrOpening ? 'Join Live Now' : 'Join Meeting'}</span>
                     </button>
                   )}
 

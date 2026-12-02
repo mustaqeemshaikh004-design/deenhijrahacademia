@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { motion, AnimatePresence, useReducedMotion } from 'motion/react';
+import { useState, useEffect, useRef, useCallback, useMemo, lazy, Suspense } from 'react';
+import { motion, AnimatePresence } from 'motion/react';
 import {
   Navbar,
   DEFAULT_SEERAHVERSE_LINKS,
@@ -10,15 +10,25 @@ import { LogoPreloader } from './components/LogoPreloader';
 import { NavigationLoader, type ProfileLoaderPreview } from './components/NavigationLoader';
 import { HeroBanner } from './components/HeroBanner';
 import { CourseCatalog } from './components/CourseCatalog';
-import { CourseDetailPage } from './components/CourseDetailPage';
-import { CourseRegistrationPage } from './components/CourseRegistrationPage';
+const CourseDetailPage = lazy(() =>
+  import('./components/CourseDetailPage').then((m) => ({ default: m.CourseDetailPage }))
+);
+const CourseRegistrationPage = lazy(() =>
+  import('./components/CourseRegistrationPage').then((m) => ({ default: m.CourseRegistrationPage }))
+);
 import { PreRegisterSection } from './components/PreRegisterSection';
 import { CounselingSection } from './components/CounselingSection';
 import { EventsPinBoard } from './components/EventsPinBoard';
-import { AuthView } from './components/AuthView';
-import { StudentPortal } from './components/StudentPortal';
-import { AdminPortal } from './components/AdminPortal';
-import { TeacherPortal } from './components/TeacherPortal';
+const AuthView = lazy(() => import('./components/AuthView').then((m) => ({ default: m.AuthView })));
+const StudentPortal = lazy(() =>
+  import('./components/StudentPortal').then((m) => ({ default: m.StudentPortal }))
+);
+const AdminPortal = lazy(() =>
+  import('./components/AdminPortal').then((m) => ({ default: m.AdminPortal }))
+);
+const TeacherPortal = lazy(() =>
+  import('./components/TeacherPortal').then((m) => ({ default: m.TeacherPortal }))
+);
 import { LiveClassroomModal, LiveSessionContext } from './components/LiveClassroomModal';
 import { CommunityHub } from './components/CommunityHub';
 import { AcademicCalendar } from './components/AcademicCalendar';
@@ -27,6 +37,7 @@ import { AboutSection } from './components/AboutSection';
 import { FacultySection } from './components/FacultySection';
 import { FacultyProfileModal } from './components/FacultyProfileModal';
 import { ContactSection } from './components/ContactSection';
+import { LibrarySection, type CreateLibraryResourcePayload } from './components/LibrarySection';
 import { NavigationAIAssistant } from './components/NavigationAIAssistant';
 import { AccountSettingsModal } from './components/AccountSettingsModal';
 import { useFirebase } from './contexts/FirebaseContext';
@@ -48,6 +59,7 @@ import type {
   FacultyProfile,
   CourseReview,
   InstructorReview,
+  LibraryResource,
 } from './types';
 import { getUserTimezone, setSavedTimezonePreference } from './utils/timezone';
 import { findCourseBySlugOrId, toCourseSlug } from './utils/courseSlug';
@@ -57,12 +69,15 @@ import {
   syncUserProfileToFirestore,
   syncCourseToFirestore,
   deleteCourseFromFirestore,
+  reconcileFirestoreCourses,
   deleteRecordingFromFirestore,
   enrollStudentInFirestore,
   syncSettingsToFirestore,
   syncEventToFirestore,
   deleteEventFromFirestore,
   syncBlogPostToFirestore,
+  syncLibraryResourceToFirestore,
+  deleteLibraryResourceFromFirestore,
   createCommunityPostInFirestore,
   addCommunityCommentInFirestore,
   toggleCommunityLikeInFirestore,
@@ -76,6 +91,7 @@ import {
   subscribeToEnrolledCourseRecordings,
   subscribeToEvents,
   subscribeToBlogPosts,
+  subscribeToLibraryResources,
   subscribeToCommunityPosts,
   subscribeToChatMessages,
   subscribeToCourseReviews,
@@ -84,9 +100,9 @@ import {
   subscribeToUserPreferences,
   saveUserThemePreferenceToFirestore,
   saveUserThemePreferenceToServer,
+  sanitizeReadNotificationIds,
   saveReadNotificationsToFirestore,
   saveReadNotificationsToServer,
-  sanitizeReadNotificationIds,
   getStoredSessionToken,
   setStoredSessionToken,
   getStoredCachedUser,
@@ -95,12 +111,14 @@ import {
   CACHED_USER_KEY,
   getAuthHeaders,
   parseApiJsonResponse,
+  readApiResponseJson,
   buildVerifiedUserFromFirebase,
 } from './services/firebaseService';
 
 const BUILT_IN_TABS = new Set([
   'home',
   'courses',
+  'library',
   'course-detail',
   'course-registration',
   'pre-register',
@@ -108,10 +126,13 @@ const BUILT_IN_TABS = new Set([
   'blogs',
   'blog-detail',
   'faculty',
+  'faculty-profile',
   'about',
   'contact',
   'schedule',
   'events',
+  'events-board',
+  'account-settings',
   'student-portal',
   'teacher-portal',
   'admin-portal',
@@ -500,6 +521,7 @@ export default function App() {
   const [moderationLogs, setModerationLogs] = useState<ModerationLog[]>([]);
   const [calendarEvents, setCalendarEvents] = useState<CalendarEvent[]>([]);
   const [articles, setArticles] = useState<BlogPost[]>([]);
+  const [libraryResources, setLibraryResources] = useState<LibraryResource[]>([]);
   const [facultyProfiles, setFacultyProfiles] = useState<FacultyProfile[]>([]);
   const [courseReviews, setCourseReviews] = useState<CourseReview[]>([]);
   const [instructorReviews, setInstructorReviews] = useState<InstructorReview[]>([]);
@@ -515,18 +537,15 @@ export default function App() {
     customNavItems: DEFAULT_SEERAHVERSE_LINKS,
   });
 
-  // Modal & Viewer States
-  const [pinBoardOpen, setPinBoardOpen] = useState(false);
-  const pinBoardAutoShownRef = useRef(false);
-  const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [authModalMode, setAuthModalMode] = useState<'signin' | 'signup'>('signin');
-  const [accountSettingsOpen, setAccountSettingsOpen] = useState(false);
+  // Page Navigation & Viewer States
   const [accountSettingsTab, setAccountSettingsTab] = useState<'timezone' | 'password'>('timezone');
   const [isTesterMode, setIsTesterMode] = useState(false);
   const isTesterModeRef = useRef(false);
   useEffect(() => {
     isTesterModeRef.current = isTesterMode;
   }, [isTesterMode]);
+  const backendCourseIdsRef = useRef<Set<string>>(new Set());
+  const hasBackendCoursesRef = useRef(false);
   const [savedAdminUser, setSavedAdminUser] = useState<User | null>(null);
   const [adminSessionToken, setAdminSessionToken] = useState<string | null>(() => {
     const stored = getStoredSessionToken();
@@ -571,6 +590,7 @@ export default function App() {
         chatRes,
         calRes,
         blogRes,
+        libraryRes,
         settingsRes,
         facultyRes,
         courseRevRes,
@@ -583,6 +603,7 @@ export default function App() {
         fetch('/api/chat/messages'),
         fetch('/api/calendar/events'),
         fetch('/api/blogs'),
+        fetch('/api/library'),
         fetch('/api/settings'),
         fetch('/api/faculty'),
         fetch('/api/reviews/courses'),
@@ -599,6 +620,7 @@ export default function App() {
         modData,
         calData,
         blogData,
+        libraryData,
         facultyData,
         courseRevData,
         instructorRevData,
@@ -611,13 +633,19 @@ export default function App() {
         isAdminViewer ? parseJsonIfOk<ModerationLog[]>(modRes) : Promise.resolve(null),
         parseJsonIfOk<CalendarEvent[]>(calRes),
         parseJsonIfOk<BlogPost[]>(blogRes),
+        parseJsonIfOk<LibraryResource[]>(libraryRes),
         parseJsonIfOk<FacultyProfile[]>(facultyRes),
         parseJsonIfOk<CourseReview[]>(courseRevRes),
         parseJsonIfOk<InstructorReview[]>(instructorRevRes),
         parseJsonIfOk<PlatformSettings>(settingsRes),
       ]);
 
-      if (Array.isArray(coursesData)) setCourses(coursesData);
+      if (Array.isArray(coursesData)) {
+        backendCourseIdsRef.current = new Set(coursesData.map((c) => c.id));
+        hasBackendCoursesRef.current = true;
+        setCourses(coursesData);
+        reconcileFirestoreCourses(coursesData.map((c) => c.id)).catch(reportFirestoreError);
+      }
       if (Array.isArray(usersData)) {
         setUsers(usersData);
         if (!isTesterModeRef.current) {
@@ -654,6 +682,15 @@ export default function App() {
         setArticles(blogData);
       }
       setArticlesLoaded(true);
+      if (Array.isArray(libraryData)) {
+        setLibraryResources((prev) => {
+          const byId = new Map(prev.map((item) => [item.id, item]));
+          libraryData.forEach((item) => byId.set(item.id, item));
+          return Array.from(byId.values()).sort(
+            (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+          );
+        });
+      }
       if (Array.isArray(facultyData)) {
         setFacultyProfiles(facultyData);
       }
@@ -914,6 +951,11 @@ export default function App() {
       ),
       subscribeToCourses(
         (fbCourses) => {
+          if (hasBackendCoursesRef.current) {
+            reconcileFirestoreCourses(Array.from(backendCourseIdsRef.current)).catch(
+              reportFirestoreError
+            );
+          }
           setCourses((prev) => {
             const byId = new Map(prev.map((c) => [c.id, c]));
             fbCourses.forEach((fc) => {
@@ -921,7 +963,7 @@ export default function App() {
               const existing = byId.get(fc.id);
               if (existing) {
                 byId.set(fc.id, { ...existing, ...fc });
-              } else {
+              } else if (!hasBackendCoursesRef.current || backendCourseIdsRef.current.has(fc.id)) {
                 byId.set(fc.id, {
                   id: fc.id,
                   code: fc.code || 'DHA-101',
@@ -972,6 +1014,18 @@ export default function App() {
             return merged;
           });
           setArticlesLoaded(true);
+        },
+        reportFirestoreError
+      ),
+      subscribeToLibraryResources(
+        (fbItems) => {
+          setLibraryResources((prev) => {
+            const byId = new Map(prev.map((item) => [item.id, item]));
+            fbItems.forEach((item) => byId.set(item.id, item));
+            return Array.from(byId.values()).sort(
+              (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+            );
+          });
         },
         reportFirestoreError
       ),
@@ -1111,13 +1165,25 @@ export default function App() {
                 changed = true;
               } else if (
                 existing.title !== fbRec.title ||
-                existing.recordedAt !== fbRec.recordedAt
+                existing.recordedAt !== fbRec.recordedAt ||
+                existing.thumbnailUrl !== fbRec.thumbnailUrl ||
+                existing.supplementaryPdfName !== fbRec.supplementaryPdfName ||
+                existing.isOrientation !== fbRec.isOrientation
               ) {
                 existingById.set(fbRec.id, {
                   ...existing,
                   title: fbRec.title,
                   duration: fbRec.duration,
                   recordedAt: fbRec.recordedAt,
+                  thumbnailUrl: fbRec.thumbnailUrl || existing.thumbnailUrl,
+                  teaserUrl: fbRec.teaserUrl ?? existing.teaserUrl,
+                  teaserStoragePath: fbRec.teaserStoragePath ?? existing.teaserStoragePath,
+                  supplementaryPdfUrl: fbRec.supplementaryPdfUrl ?? existing.supplementaryPdfUrl,
+                  supplementaryPdfName: fbRec.supplementaryPdfName ?? existing.supplementaryPdfName,
+                  supplementaryPdfStoragePath:
+                    fbRec.supplementaryPdfStoragePath ?? existing.supplementaryPdfStoragePath,
+                  isOrientation: fbRec.isOrientation,
+                  fileSize: fbRec.fileSize || existing.fileSize,
                 });
                 changed = true;
               }
@@ -1145,11 +1211,15 @@ export default function App() {
           fetch('/api/courses', { headers, credentials: 'include' }),
           fetch('/api/calendar/events'),
         ]);
-        if (coursesRes.ok) {
-          setCourses(await coursesRes.json());
+        const parsedCourses = await parseJsonIfOk<Course[]>(coursesRes);
+        if (parsedCourses) {
+          backendCourseIdsRef.current = new Set(parsedCourses.map((c) => c.id));
+          hasBackendCoursesRef.current = true;
+          setCourses(parsedCourses);
         }
-        if (calRes.ok) {
-          setCalendarEvents(await calRes.json());
+        const parsedCal = await parseJsonIfOk<CalendarEvent[]>(calRes);
+        if (parsedCal) {
+          setCalendarEvents(parsedCal);
         }
       } catch {
         // Non-fatal background sync
@@ -1209,6 +1279,7 @@ export default function App() {
         meetingPasscode: matchedEvent.meetingPasscode,
         joinUrl: matchedEvent.joinUrl,
       });
+      setActiveTab('classroom');
       return;
     }
 
@@ -1232,18 +1303,11 @@ export default function App() {
           meetingPasscode: sch.zoomPasscode,
           joinUrl: sch.zoomJoinUrl,
         });
+        setActiveTab('classroom');
         return;
       }
     }
   }, [preloaderFinished, currentUser, calendarEvents, courses]);
-
-  // Automatically open rectangular Events Poster Pin Board once on initial home load
-  useEffect(() => {
-    if (preloaderFinished && !pinBoardAutoShownRef.current && activeTab === 'home') {
-      pinBoardAutoShownRef.current = true;
-      setPinBoardOpen(true);
-    }
-  }, [preloaderFinished, activeTab]);
 
   // Fast Themed Navigation Loader Trigger (650ms)
   const handleNavigateWithLoader = (
@@ -1257,6 +1321,8 @@ export default function App() {
       targetTab !== 'blog-detail' &&
       targetTab !== 'course-detail' &&
       targetTab !== 'course-registration' &&
+      targetTab !== 'faculty-profile' &&
+      targetTab !== 'classroom' &&
       !(targetTab === 'signup' && nextSignupType && nextSignupType !== signupType)
     ) {
       return;
@@ -1281,12 +1347,22 @@ export default function App() {
         ? 'Chancellor Profile'
         : targetTab === 'blogs'
         ? 'Scholastic Articles'
+        : targetTab === 'library'
+        ? 'Academic Library & Resources'
         : targetTab === 'blog-detail'
         ? 'Scholastic Article'
         : targetTab === 'course-detail'
         ? 'Course Overview'
         : targetTab === 'course-registration'
         ? 'Free Cohort Registration'
+        : targetTab === 'events-board'
+        ? 'Academy Notice Board'
+        : targetTab === 'faculty-profile'
+        ? 'Faculty Scholar Profile'
+        : targetTab === 'account-settings'
+        ? 'Account & Timezone Preferences'
+        : targetTab === 'classroom'
+        ? 'Live Sanctuary Classroom'
         : targetTab === 'signup'
         ? resolvedSignupType === 'instructor'
           ? 'Instructor Sign Up'
@@ -1335,7 +1411,6 @@ export default function App() {
     if (navTimeoutRef.current) {
       clearTimeout(navTimeoutRef.current);
     }
-    setPinBoardOpen(false);
     setNavigatingProfile(null);
     setNavigatingTarget(course.title);
     setNavigatingSubtitle('Loading curriculum, orientation & cohort explanation...');
@@ -1359,7 +1434,6 @@ export default function App() {
     if (navTimeoutRef.current) {
       clearTimeout(navTimeoutRef.current);
     }
-    setPinBoardOpen(false);
     setNavigatingProfile(null);
     setNavigatingTarget(`Register: ${course.title}`);
     setNavigatingSubtitle('Preparing free $0 cohort admission sheet...');
@@ -1463,15 +1537,25 @@ export default function App() {
       showToast('error', msg);
       throw new Error(msg);
     }
-    const data = await res.json();
+    const data = await readApiResponseJson<{
+      user?: User;
+      course?: Course;
+      sessionToken?: string;
+    }>(res, 'Failed to enroll in course');
     let effectiveUser = currentUserRef.current;
 
-    if (data?.user && data?.sessionToken) {
+    if (data?.sessionToken) {
       setStoredSessionToken(data.sessionToken);
+    }
+    if (data?.user) {
       setStoredCachedUser(data.user);
       setCurrentUser(data.user);
       currentUserRef.current = data.user;
       effectiveUser = data.user;
+    }
+    const enrolledTz = data?.user?.timezone || intake.timezone;
+    if (enrolledTz) {
+      setSavedTimezonePreference(enrolledTz);
     }
 
     if (data?.course) {
@@ -1505,14 +1589,13 @@ export default function App() {
     await fetchData(effectiveUser);
     showToast(
       'success',
-      `Enrollment confirmed for ${targetCourse?.title || 'your course'}! Added to your Student Dashboard.`
+      `Enrollment confirmed for ${targetCourse?.title || 'your course'}! Schedule synced to ${enrolledTz || getUserTimezone()}.`
     );
   };
 
   const handleEnrollCourse = async (courseId: string) => {
     const targetCourse = courses.find((c) => c.id === courseId);
     if (!currentUser) {
-      setAuthModalOpen(false);
       if (targetCourse) {
         handleOpenCoursePage(targetCourse);
       } else {
@@ -1526,20 +1609,23 @@ export default function App() {
       fullName: `${currentUser.firstName} ${currentUser.lastName}`.trim(),
       email: currentUser.email,
       gender: currentUser.gender,
+      timezone: currentUser.timezone || getUserTimezone(),
     });
   };
 
   const handleStartMeeting = async (session: LiveSessionContext) => {
     setActiveLiveSession({ ...session, mode: 'host' });
+    handleNavigateWithLoader('classroom');
     try {
       const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-      await fetch('/api/zoom/start-meeting', {
+      await fetch('/api/meetings/start', {
         method: 'POST',
         headers,
         body: JSON.stringify({
           courseId: session.courseId,
           scheduleId: session.scheduleId,
           eventId: session.eventId,
+          meetingId: session.meetingId,
         }),
       });
       await fetchData();
@@ -1550,7 +1636,6 @@ export default function App() {
 
   const handleJoinClassWithAttendance = async (courseId: string, scheduleId: string) => {
     if (!currentUser) {
-      setAuthModalOpen(false);
       handleNavigateWithLoader('signin');
       return;
     }
@@ -1563,11 +1648,16 @@ export default function App() {
       courseId,
       courseTitle: targetCourse?.title,
       scheduleId,
-      instructorName: targetCourse?.instructorName || 'Mustaqeem Shaikh',
+      instructorName: targetSch?.instructorName || targetCourse?.instructorName || 'Mustaqeem Shaikh',
       meetingId: targetSch?.zoomMeetingId || `DHA-${scheduleId.slice(-6)}`,
       meetingPasscode: targetSch?.zoomPasscode || '78699',
-      joinUrl: targetSch?.zoomJoinUrl,
+      joinUrl: targetCourse?.zoomLink || targetSch?.zoomJoinUrl,
+      timeUtcOrIso: targetSch?.timeUtc,
+      dayOfWeek: targetSch?.dayOfWeek,
+      sourceTimezone: targetSch?.sourceTimezone,
+      sourceTime: targetSch?.sourceTime,
     });
+    handleNavigateWithLoader('classroom');
 
     try {
       const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
@@ -1579,7 +1669,7 @@ export default function App() {
           scheduleId,
           studentId: currentUser.id,
           studentName: `${currentUser.firstName} ${currentUser.lastName}`,
-          timezoneDetected: getUserTimezone(),
+          timezoneDetected: currentUser.timezone || getUserTimezone(),
         }),
       });
       if (res.ok) {
@@ -1593,11 +1683,9 @@ export default function App() {
 
   const handleJoinEventMeeting = async (ev: CalendarEvent) => {
     if (!currentUser) {
-      setPinBoardOpen(false);
       handleNavigateWithLoader('signin');
       return;
     }
-    setPinBoardOpen(false);
     setActiveLiveSession({
       mode: currentUser.role === 'admin' || currentUser.role === 'teacher' ? 'host' : 'student',
       title: ev.title,
@@ -1608,7 +1696,12 @@ export default function App() {
       meetingId: ev.meetingId || ev.id,
       meetingPasscode: ev.meetingPasscode || '78699',
       joinUrl: ev.joinUrl,
+      timeUtcOrIso: ev.startUtc || ev.timeUtc,
+      dayOfWeek: ev.dayOfWeek,
+      sourceTimezone: ev.sourceTimezone,
+      sourceTime: ev.sourceTime,
     });
+    handleNavigateWithLoader('classroom');
 
     if (ev.courseId) {
       try {
@@ -1621,7 +1714,7 @@ export default function App() {
             scheduleId: ev.id,
             studentId: currentUser.id,
             studentName: `${currentUser.firstName} ${currentUser.lastName}`,
-            timezoneDetected: getUserTimezone(),
+            timezoneDetected: currentUser.timezone || getUserTimezone(),
           }),
         });
       } catch {
@@ -1632,7 +1725,6 @@ export default function App() {
   };
 
   const handleStartEventMeeting = async (ev: CalendarEvent) => {
-    setPinBoardOpen(false);
     await handleStartMeeting({
       mode: 'host',
       title: ev.title,
@@ -1643,6 +1735,10 @@ export default function App() {
       meetingId: ev.meetingId || ev.id,
       meetingPasscode: ev.meetingPasscode,
       joinUrl: ev.joinUrl,
+      timeUtcOrIso: ev.startUtc || ev.timeUtc,
+      dayOfWeek: ev.dayOfWeek,
+      sourceTimezone: ev.sourceTimezone,
+      sourceTime: ev.sourceTime,
     });
   };
 
@@ -1651,7 +1747,10 @@ export default function App() {
       const headers = await getAuthHeaders();
       const res = await fetch(`/api/student-viewer/${courseId}/${studentId}`, { headers });
       if (res.ok) {
-        const data = await res.json();
+        const data = await readApiResponseJson<{
+          student: User;
+          progress: StudentSubjectProgress;
+        }>(res, 'Unable to open student portal view');
         if (navTimeoutRef.current) {
           clearTimeout(navTimeoutRef.current);
         }
@@ -1692,7 +1791,7 @@ export default function App() {
       showToast('error', msg);
       throw new Error(msg);
     }
-    const data = await res.json();
+    const data = await readApiResponseJson<{ course?: Course }>(res, 'Failed to seed sample course');
     if (data.course) {
       syncCourseToFirestore(data.course).catch(reportFirestoreError);
     }
@@ -1713,10 +1812,30 @@ export default function App() {
       showToast('error', msg);
       throw new Error(msg);
     }
-    const created: Course = await res.json();
+    const created = await readApiResponseJson<Course>(res, 'Failed to publish course');
+    backendCourseIdsRef.current.add(created.id);
+    hasBackendCoursesRef.current = true;
     syncCourseToFirestore(created).catch(reportFirestoreError);
     await fetchData();
     showToast('success', `Course "${created.title}" published and saved.`);
+  };
+
+  const handleUpdateCourse = async (courseId: string, patch: Partial<Course>) => {
+    const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
+    const res = await fetch(`/api/courses/${courseId}`, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify(patch),
+    });
+    if (!res.ok) {
+      const msg = await readApiError(res, 'Failed to update course details');
+      showToast('error', msg);
+      throw new Error(msg);
+    }
+    const updated = await readApiResponseJson<Course>(res, 'Failed to update course details');
+    syncCourseToFirestore(updated).catch(reportFirestoreError);
+    await fetchData();
+    showToast('success', `Course "${updated.title}" updated and saved.`);
   };
 
   const handleDeleteCourse = async (courseId: string) => {
@@ -1730,6 +1849,7 @@ export default function App() {
       showToast('error', msg);
       throw new Error(msg);
     }
+    backendCourseIdsRef.current.delete(courseId);
     deleteCourseFromFirestore(courseId).catch(reportFirestoreError);
     await fetchData();
     showToast('success', 'Course permanently deleted.');
@@ -1780,12 +1900,31 @@ export default function App() {
       showToast('error', msg);
       throw new Error(msg);
     }
-    const savedRec: CompletedVideoArchive = await res.json();
+    const savedRec = await readApiResponseJson<CompletedVideoArchive>(
+      res,
+      'Failed to save lecture recording'
+    );
+    setCourses((prev) =>
+      prev.map((c) =>
+        c.id === courseId
+          ? {
+              ...c,
+              videoArchives: [
+                ...(c.videoArchives || []).filter((r) => r.id !== savedRec.id),
+                savedRec,
+              ],
+            }
+          : c
+      )
+    );
     const targetCourse = courses.find((c) => c.id === courseId);
     if (targetCourse) {
       syncCourseToFirestore({
         ...targetCourse,
-        videoArchives: [...(targetCourse.videoArchives || []), savedRec],
+        videoArchives: [
+          ...(targetCourse.videoArchives || []).filter((r) => r.id !== savedRec.id),
+          savedRec,
+        ],
       }).catch(reportFirestoreError);
     }
     await fetchData();
@@ -1808,7 +1947,22 @@ export default function App() {
       showToast('error', msg);
       throw new Error(msg);
     }
-    const updatedRec: CompletedVideoArchive = await res.json();
+    const updatedRec = await readApiResponseJson<CompletedVideoArchive>(
+      res,
+      'Failed to update recording'
+    );
+    setCourses((prev) =>
+      prev.map((c) =>
+        c.id === courseId
+          ? {
+              ...c,
+              videoArchives: (c.videoArchives || []).map((r) =>
+                r.id === recId ? updatedRec : r
+              ),
+            }
+          : c
+      )
+    );
     const targetCourse = courses.find((c) => c.id === courseId);
     if (targetCourse) {
       syncCourseToFirestore({
@@ -1835,6 +1989,16 @@ export default function App() {
       showToast('error', msg);
       throw new Error(msg);
     }
+    setCourses((prev) =>
+      prev.map((c) =>
+        c.id === courseId
+          ? {
+              ...c,
+              videoArchives: (c.videoArchives || []).filter((r) => r.id !== recId),
+            }
+          : c
+      )
+    );
     deleteRecordingFromFirestore(courseId, recId, targetRec?.storagePath).catch(reportFirestoreError);
     await fetchData();
     showToast('success', 'Recording deleted.');
@@ -1852,7 +2016,9 @@ export default function App() {
       showToast('error', msg);
       throw new Error(msg);
     }
-    const data = await res.json();
+    const data = await readApiResponseJson<
+      CustomNavItem[] | { customNavItems?: CustomNavItem[] }
+    >(res, 'Failed to save navigation bar items');
     const updatedItems = Array.isArray(data) ? data : data.customNavItems || items;
     const nextSettings = { ...settings, customNavItems: updatedItems };
     setSettings(nextSettings);
@@ -1872,7 +2038,10 @@ export default function App() {
       showToast('error', msg);
       throw new Error(msg);
     }
-    const updated: PlatformSettings = await res.json();
+    const updated = await readApiResponseJson<PlatformSettings>(
+      res,
+      'Failed to save platform settings'
+    );
     setSettings(updated);
     syncSettingsToFirestore(updated).catch(reportFirestoreError);
     showToast('success', 'Platform branding & hero settings saved.');
@@ -1890,7 +2059,10 @@ export default function App() {
       showToast('error', msg);
       throw new Error(msg);
     }
-    const created: CalendarEvent = await res.json();
+    const created = await readApiResponseJson<CalendarEvent>(
+      res,
+      'Failed to pin event to poster board'
+    );
     syncEventToFirestore(created).catch(reportFirestoreError);
     await fetchData();
     showToast('success', `Live class "${created.title}" scheduled with meeting link & pinned.`);
@@ -1909,7 +2081,10 @@ export default function App() {
       showToast('error', msg);
       throw new Error(msg);
     }
-    const updated: CalendarEvent = await res.json();
+    const updated = await readApiResponseJson<CalendarEvent>(
+      res,
+      'Failed to update event pin state'
+    );
     syncEventToFirestore(updated).catch(reportFirestoreError);
     await fetchData();
     showToast('success', pinned ? 'Event pinned to poster board.' : 'Event unpinned from poster board.');
@@ -1929,29 +2104,6 @@ export default function App() {
     deleteEventFromFirestore(id).catch(reportFirestoreError);
     await fetchData();
     showToast('success', 'Event deleted from poster board and schedule.');
-  };
-
-  const handleTriggerZoomWebhook = async (courseId: string) => {
-    const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-    const res = await fetch('/api/zoom/webhook/recording-completed', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        courseId,
-        topic: 'Live Cohort Recording: Prophetic Pedagogy',
-        duration: '1 hr 22 min',
-      }),
-    });
-    if (!res.ok) {
-      const msg = await readApiError(res, 'Failed to sync Zoom recording webhook');
-      showToast('error', msg);
-      return;
-    }
-    await fetchData();
-    showToast(
-      'success',
-      'Zoom automated recording webhook caught and synced to the course video archive.'
-    );
   };
 
   const handleAddCommunityPost = async (
@@ -1975,8 +2127,10 @@ export default function App() {
         mediaUrl,
       }),
     });
-    const data: CommunityPost & { error?: string } = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Failed to publish post.');
+    const data = await readApiResponseJson<CommunityPost & { error?: string }>(
+      res,
+      'Failed to publish post.'
+    );
     createCommunityPostInFirestore(data).catch(reportFirestoreError);
     await fetchData();
   };
@@ -2011,8 +2165,10 @@ export default function App() {
         content,
       }),
     });
-    const data: PostComment & { error?: string } = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Failed to add comment.');
+    const data = await readApiResponseJson<PostComment & { error?: string }>(
+      res,
+      'Failed to add comment.'
+    );
     if (firestorePostIdsRef.current.has(postId)) {
       addCommunityCommentInFirestore(postId, data).catch(reportFirestoreError);
     }
@@ -2035,8 +2191,10 @@ export default function App() {
         content,
       }),
     });
-    const data: ChatMessage & { error?: string } = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Failed to send message.');
+    const data = await readApiResponseJson<ChatMessage & { error?: string }>(
+      res,
+      'Failed to send message.'
+    );
     createChatMessageInFirestore(data).catch(reportFirestoreError);
     await fetchData();
   };
@@ -2053,10 +2211,55 @@ export default function App() {
       showToast('error', msg);
       throw new Error(msg);
     }
-    const created: BlogPost = await res.json();
+    const created = await readApiResponseJson<BlogPost>(
+      res,
+      'Failed to publish blog article'
+    );
     syncBlogPostToFirestore(created).catch(reportFirestoreError);
     await fetchData();
     showToast('success', 'Blog post published.');
+  };
+
+  const handleCreateLibraryResource = async (
+    payload: CreateLibraryResourcePayload
+  ): Promise<LibraryResource> => {
+    const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
+    const res = await fetch('/api/library', {
+      method: 'POST',
+      headers,
+      credentials: 'include',
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const msg = await readApiError(res, 'Failed to publish library resource');
+      showToast('error', msg);
+      throw new Error(msg);
+    }
+    const created = await readApiResponseJson<LibraryResource>(
+      res,
+      'Failed to publish library resource'
+    );
+    setLibraryResources((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
+    syncLibraryResourceToFirestore(created).catch(reportFirestoreError);
+    showToast('success', `"${created.title}" published to Academic Library.`);
+    return created;
+  };
+
+  const handleDeleteLibraryResource = async (id: string, storagePath?: string) => {
+    const headers = await getAuthHeaders();
+    const res = await fetch(`/api/library/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers,
+      credentials: 'include',
+    });
+    if (!res.ok) {
+      const msg = await readApiError(res, 'Failed to delete library resource');
+      showToast('error', msg);
+      throw new Error(msg);
+    }
+    setLibraryResources((prev) => prev.filter((item) => item.id !== id));
+    deleteLibraryResourceFromFirestore(id, storagePath).catch(reportFirestoreError);
+    showToast('info', 'Library resource removed.');
   };
 
   const handleReviewModerationLog = async (logId: string) => {
@@ -2070,50 +2273,49 @@ export default function App() {
     }
   };
 
-  const handleOpenFacultyByInstructor = useCallback(
-    (instructorId: string, instructorName: string) => {
-      const cleanName = (instructorName || '').trim().toLowerCase();
-      const matched =
-        facultyProfiles.find(
-          (f) =>
-            (instructorId && f.id === instructorId) ||
-            (cleanName && f.fullName.trim().toLowerCase() === cleanName)
-        ) || null;
-      if (matched) {
-        setSelectedFacultyProfile(matched);
-        return;
-      }
-      const displayName = instructorName?.trim() || 'Mustaqeem Shaikh';
-      const nameParts = displayName.split(/\s+/);
-      const isDirector = cleanName.includes('mustaqeem') || instructorId === 'admin-mustaqeem';
-      setSelectedFacultyProfile({
-        id: instructorId || `faculty-${displayName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
-        firstName: nameParts[0] || displayName,
-        lastName: nameParts.slice(1).join(' '),
-        fullName: displayName,
-        title: isDirector ? 'Founding Director' : 'Course Instructor',
-        roleLabel: isDirector
-          ? 'Founding Director & Lead Academic Steward'
-          : 'Academy Cohort Instructor & Mentor',
-        specialty: isDirector
-          ? 'Institutional Architecture, Seerah & Scholastic Oversight'
-          : 'Classical Islamic Sciences & Guided Instruction',
-        bio: isDirector
-          ? 'Leading curriculum governance, academic admissions, live scholarly instruction, and digital classroom infrastructure for Deen Hijrah Academia.'
-          : `Dedicated academy scholar guiding structured cohorts, primary text analysis, and student mastery reviews at Deen Hijrah Academia.`,
-        qualifications: isDirector
-          ? [
-              'Founding Director & Academic Chancellor — Deen Hijrah Academia',
-              'Curriculum Architect for Seerah & Classical Studies',
-            ]
-          : ['Certified Faculty Instructor — Deen Hijrah Academia'],
-        email: isDirector ? 'faculty.director@deenhijrahacademia.edu' : undefined,
-        gender: 'male',
-        isVerifiedDirector: isDirector,
-      });
-    },
-    [facultyProfiles]
-  );
+  const handleOpenFacultyByInstructor = (instructorId: string, instructorName: string) => {
+    const cleanName = (instructorName || '').trim().toLowerCase();
+    const matched =
+      facultyProfiles.find(
+        (f) =>
+          (instructorId && f.id === instructorId) ||
+          (cleanName && f.fullName.trim().toLowerCase() === cleanName)
+      ) || null;
+    if (matched) {
+      setSelectedFacultyProfile(matched);
+      handleNavigateWithLoader('faculty-profile');
+      return;
+    }
+    const displayName = instructorName?.trim() || 'Mustaqeem Shaikh';
+    const nameParts = displayName.split(/\s+/);
+    const isDirector = cleanName.includes('mustaqeem') || instructorId === 'admin-mustaqeem';
+    setSelectedFacultyProfile({
+      id: instructorId || `faculty-${displayName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+      firstName: nameParts[0] || displayName,
+      lastName: nameParts.slice(1).join(' '),
+      fullName: displayName,
+      title: isDirector ? 'Founding Director' : 'Course Instructor',
+      roleLabel: isDirector
+        ? 'Founding Director & Lead Academic Steward'
+        : 'Academy Cohort Instructor & Mentor',
+      specialty: isDirector
+        ? 'Institutional Architecture, Seerah & Scholastic Oversight'
+        : 'Classical Islamic Sciences & Guided Instruction',
+      bio: isDirector
+        ? 'Leading curriculum governance, academic admissions, live scholarly instruction, and digital classroom infrastructure for Deen Hijrah Academia.'
+        : `Dedicated academy scholar guiding structured cohorts, primary text analysis, and student mastery reviews at Deen Hijrah Academia.`,
+      qualifications: isDirector
+        ? [
+            'Founding Director & Academic Chancellor — Deen Hijrah Academia',
+            'Curriculum Architect for Seerah & Classical Studies',
+          ]
+        : ['Certified Faculty Instructor — Deen Hijrah Academia'],
+      email: isDirector ? 'faculty.director@deenhijrahacademia.edu' : undefined,
+      gender: 'male',
+      isVerifiedDirector: isDirector,
+    });
+    handleNavigateWithLoader('faculty-profile');
+  };
 
   const handleSaveCourseReview = async (
     courseId: string,
@@ -2131,7 +2333,10 @@ export default function App() {
       const msg = await readApiError(res, 'Failed to publish course review.');
       throw new Error(msg);
     }
-    const saved: CourseReview = await res.json();
+    const saved = await readApiResponseJson<CourseReview>(
+      res,
+      'Failed to publish course review.'
+    );
     setCourseReviews((prev) => [
       saved,
       ...prev.filter((r) => r.id !== saved.id),
@@ -2175,7 +2380,10 @@ export default function App() {
       const msg = await readApiError(res, 'Failed to publish instructor review.');
       throw new Error(msg);
     }
-    const saved: InstructorReview = await res.json();
+    const saved = await readApiResponseJson<InstructorReview>(
+      res,
+      'Failed to publish instructor review.'
+    );
     setInstructorReviews((prev) => [
       saved,
       ...prev.filter((r) => r.id !== saved.id),
@@ -2216,6 +2424,7 @@ export default function App() {
         continue;
       }
       for (const rec of course.videoArchives || []) {
+        if (rec.approvalStatus === 'pending') continue;
         const id = `rec:${course.id}:${rec.id}`;
         items.push({
           id,
@@ -2345,7 +2554,7 @@ export default function App() {
       return;
     }
     if (notif.type === 'pinned_event') {
-      setPinBoardOpen(true);
+      handleNavigateWithLoader('events-board');
     }
   };
 
@@ -2355,7 +2564,6 @@ export default function App() {
   };
 
   const isLight = theme === 'light';
-  const prefersReducedPageMotion = useReducedMotion();
   const routeTransitionKey = `${activeTab}:${selectedCourseId || ''}:${selectedBlogId || ''}:${
     activeTab === 'signup' ? signupType : ''
   }`;
@@ -2439,7 +2647,7 @@ export default function App() {
         }}
         onOpenAccountSettings={(tab = 'timezone') => {
           setAccountSettingsTab(tab);
-          setAccountSettingsOpen(true);
+          handleNavigateWithLoader('account-settings');
         }}
         customLogoUrl={settings.customLogoUrl}
         customNavItems={settings.customNavItems}
@@ -2481,41 +2689,8 @@ export default function App() {
               onOpenEnrollment={() => handleNavigateWithLoader('signup')}
               totalCoursesCount={courses.length}
               pinnedEventsCount={pinnedEventsCount}
-              onOpenPinBoard={() => setPinBoardOpen(true)}
+              onOpenPinBoard={() => handleNavigateWithLoader('events-board')}
             />
-
-            {/* Quick Navigation Strips */}
-            <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 -mt-6 relative z-20">
-              <div className={`p-2 sm:p-3 rounded-2xl backdrop-blur-md border flex flex-wrap items-center justify-center gap-2 sm:gap-3 text-xs shadow-xl transition-colors ${
-                isLight ? 'bg-white/95 border-slate-200' : 'bg-[#0A192F]/90 border-slate-800'
-              }`}>
-                <span className="text-slate-400 font-mono text-[11px] mr-1 hidden sm:inline">Explore:</span>
-                {publicNavLinks
-                  .filter((item) => item.key !== 'home')
-                  .map((item) => (
-                    <button
-                      key={item.key}
-                      type="button"
-                      onClick={() => {
-                        if (item.key === 'courses') {
-                          const el = document.getElementById('catalog-section');
-                          if (el) el.scrollIntoView({ behavior: 'smooth' });
-                          else handleNavigateWithLoader('courses');
-                        } else {
-                          handleNavigateWithLoader(item.key);
-                        }
-                      }}
-                      className={`px-3 py-1.5 rounded-xl border transition-colors font-medium whitespace-nowrap ${
-                        isLight
-                          ? 'bg-slate-100 hover:bg-[#00F2FE]/20 hover:text-[#0284C7] border-slate-200 text-slate-700'
-                          : 'bg-slate-900/80 hover:bg-[#00F2FE]/20 hover:text-[#00F2FE] border-slate-700/60 text-slate-300'
-                      }`}
-                    >
-                      {item.label}
-                    </button>
-                  ))}
-              </div>
-            </div>
 
             {/* Courses Catalog Section */}
             <div id="catalog-section">
@@ -2540,7 +2715,10 @@ export default function App() {
               facultyProfiles={facultyProfiles}
               courses={courses}
               instructorReviews={instructorReviews}
-              onSelectFaculty={(prof) => setSelectedFacultyProfile(prof)}
+              onSelectFaculty={(prof) => {
+                setSelectedFacultyProfile(prof);
+                handleNavigateWithLoader('faculty-profile');
+              }}
             />
 
             {/* Contact Section */}
@@ -2565,42 +2743,59 @@ export default function App() {
           </div>
         )}
 
-        {/* TAB: COURSE DETAIL PAGE (SeerahVerse Overview + SourceCode Recordings Workspace + Intake Enrollment) */}
-        {activeTab === 'course-detail' && (
-          <CourseDetailPage
-            course={selectedCourseObj}
+        {/* TAB: ACADEMIC LIBRARY & RESOURCES */}
+        {activeTab === 'library' && (
+          <LibrarySection
+            resources={libraryResources}
+            courses={courses}
             currentUser={currentUser}
-            customLogoUrl={settings.customLogoUrl}
-            onBackToCourses={() => handleNavigateWithLoader('courses')}
-            onEnrollWithIntake={handleEnrollCourseWithIntake}
-            onJoinClassWithAttendance={handleJoinClassWithAttendance}
-            onStartMeeting={(info) => {
-              void handleStartMeeting({
-                mode: 'host',
-                title: info.title,
-                courseId: info.courseId,
-                courseTitle: info.courseTitle,
-                scheduleId: info.scheduleId,
-                instructorName: info.instructorName,
-                meetingId: info.meetingId,
-                meetingPasscode: info.meetingPasscode,
-                joinUrl: info.joinUrl,
-              });
-            }}
-            onNavigateToPortal={() => handleNavigateWithLoader('student-portal')}
-            onNavigateToRegistration={handleOpenCourseRegistration}
-            onRefreshData={fetchData}
-            courseReviews={courseReviews}
-            onSaveCourseReview={handleSaveCourseReview}
-            onDeleteCourseReview={handleDeleteCourseReview}
-            onSelectInstructor={handleOpenFacultyByInstructor}
+            onCreateResource={handleCreateLibraryResource}
+            onDeleteResource={handleDeleteLibraryResource}
             onNavigateAuth={(mode) => handleNavigateWithLoader(mode)}
           />
         )}
 
+        {/* TAB: COURSE DETAIL PAGE (SeerahVerse Overview + SourceCode Recordings Workspace + Intake Enrollment) */}
+        {activeTab === 'course-detail' && (
+          <Suspense fallback={<div className="min-h-[60vh]" />}>
+            <CourseDetailPage
+              course={selectedCourseObj}
+              events={calendarEvents}
+              currentUser={currentUser}
+              customLogoUrl={settings.customLogoUrl}
+              onBackToCourses={() => handleNavigateWithLoader('courses')}
+              onEnrollWithIntake={handleEnrollCourseWithIntake}
+              onJoinClassWithAttendance={handleJoinClassWithAttendance}
+              onJoinEventMeeting={handleJoinEventMeeting}
+              onStartMeeting={(info) => {
+                void handleStartMeeting({
+                  mode: 'host',
+                  title: info.title,
+                  courseId: info.courseId,
+                  courseTitle: info.courseTitle,
+                  scheduleId: info.scheduleId,
+                  instructorName: info.instructorName,
+                  meetingId: info.meetingId,
+                  meetingPasscode: info.meetingPasscode,
+                  joinUrl: info.joinUrl,
+                });
+              }}
+              onNavigateToPortal={() => handleNavigateWithLoader('student-portal')}
+              onNavigateToRegistration={handleOpenCourseRegistration}
+              onRefreshData={fetchData}
+              courseReviews={courseReviews}
+              onSaveCourseReview={handleSaveCourseReview}
+              onDeleteCourseReview={handleDeleteCourseReview}
+              onSelectInstructor={handleOpenFacultyByInstructor}
+              onNavigateAuth={(mode) => handleNavigateWithLoader(mode)}
+            />
+          </Suspense>
+        )}
+
         {/* TAB: DEDICATED FREE COURSE REGISTRATION PAGE (/course-registration?course=<id>) */}
         {activeTab === 'course-registration' && (
-          <CourseRegistrationPage
+          <Suspense fallback={<div className="min-h-[60vh]" />}>
+            <CourseRegistrationPage
             course={selectedCourseObj}
             currentUser={currentUser}
             customLogoUrl={settings.customLogoUrl}
@@ -2619,6 +2814,7 @@ export default function App() {
             }}
             onOpenStudentPortal={() => handleNavigateWithLoader('student-portal')}
           />
+          </Suspense>
         )}
 
         {/* TAB: PRE-REGISTER */}
@@ -2662,8 +2858,41 @@ export default function App() {
             facultyProfiles={facultyProfiles}
             courses={courses}
             instructorReviews={instructorReviews}
-            onSelectFaculty={(prof) => setSelectedFacultyProfile(prof)}
+            onSelectFaculty={(prof) => {
+              setSelectedFacultyProfile(prof);
+              handleNavigateWithLoader('faculty-profile');
+            }}
           />
+        )}
+
+        {/* TAB: FACULTY PROFILE FULL PAGE */}
+        {activeTab === 'faculty-profile' && (
+          selectedFacultyProfile ? (
+            <FacultyProfileModal
+              faculty={selectedFacultyProfile}
+              courses={courses}
+              reviews={instructorReviews}
+              currentUser={currentUser}
+              onClose={() => {
+                setSelectedFacultyProfile(null);
+                handleNavigateWithLoader('faculty');
+              }}
+              onSelectCourse={handleOpenCoursePage}
+              onSaveInstructorReview={handleSaveInstructorReview}
+              onDeleteInstructorReview={handleDeleteInstructorReview}
+              onNavigateAuth={(mode) => handleNavigateWithLoader(mode)}
+            />
+          ) : (
+            <FacultySection
+              facultyProfiles={facultyProfiles}
+              courses={courses}
+              instructorReviews={instructorReviews}
+              onSelectFaculty={(prof) => {
+                setSelectedFacultyProfile(prof);
+                handleNavigateWithLoader('faculty-profile');
+              }}
+            />
+          )
         )}
 
         {/* TAB: ABOUT */}
@@ -2678,7 +2907,7 @@ export default function App() {
             events={calendarEvents}
             courses={courses}
             onSelectCourse={handleOpenCoursePage}
-            onOpenPinBoard={() => setPinBoardOpen(true)}
+            onOpenPinBoard={() => handleNavigateWithLoader('events-board')}
             isAdmin={currentUser?.role === 'admin'}
             isStaff={currentUser?.role === 'admin' || currentUser?.role === 'teacher'}
             onDeleteEvent={(id) => {
@@ -2689,84 +2918,231 @@ export default function App() {
           />
         )}
 
+        {/* TAB: ACADEMY NOTICE BOARD FULL PAGE */}
+        {activeTab === 'events-board' && (
+          <EventsPinBoard
+            isOpen={true}
+            events={calendarEvents}
+            courses={courses}
+            customLogoUrl={settings.customLogoUrl}
+            isAdmin={currentUser?.role === 'admin'}
+            isStaff={currentUser?.role === 'admin' || currentUser?.role === 'teacher'}
+            onClose={() => handleNavigateWithLoader('events')}
+            onSelectCourse={handleOpenCoursePage}
+            onTogglePinEvent={handleTogglePinEvent}
+            onDeleteEvent={handleDeleteEvent}
+            onManageEvents={() =>
+              handleNavigateWithLoader(
+                currentUser?.role === 'teacher' ? 'teacher-portal' : 'admin-portal'
+              )
+            }
+            onJoinEventMeeting={handleJoinEventMeeting}
+            onStartEventMeeting={handleStartEventMeeting}
+          />
+        )}
+
+        {/* TAB: ACCOUNT SETTINGS FULL PAGE */}
+        {activeTab === 'account-settings' && (
+          <AccountSettingsModal
+            isOpen={true}
+            initialTab={accountSettingsTab}
+            currentUser={currentUser}
+            onClose={() =>
+              handleNavigateWithLoader(
+                currentUser?.role === 'admin'
+                  ? 'admin-portal'
+                  : currentUser?.role === 'teacher'
+                  ? 'teacher-portal'
+                  : currentUser
+                  ? 'student-portal'
+                  : 'home'
+              )
+            }
+            onUserUpdated={(updatedUser) => {
+              setCurrentUser(updatedUser);
+              currentUserRef.current = updatedUser;
+              setStoredCachedUser(updatedUser);
+              if (updatedUser.role === 'admin') {
+                setSavedAdminUser(updatedUser);
+              }
+            }}
+            onNotify={(kind, message) => showToast(kind, message)}
+          />
+        )}
+
+        {/* TAB: LIVE SANCTUARY CLASSROOM FULL PAGE */}
+        {activeTab === 'classroom' && (
+          currentUser && activeLiveSession ? (
+            <LiveClassroomModal
+              session={activeLiveSession}
+              currentUser={currentUser}
+              courses={courses}
+              onClose={() => {
+                setActiveLiveSession(null);
+                handleNavigateWithLoader(
+                  currentUser.role === 'admin'
+                    ? 'admin-portal'
+                    : currentUser.role === 'teacher'
+                    ? 'teacher-portal'
+                    : 'student-portal'
+                );
+              }}
+              onRecordingSaved={(courseId, rec) => {
+                setCourses((prev) =>
+                  prev.map((c) =>
+                    c.id === courseId
+                      ? { ...c, videoArchives: [...(c.videoArchives || []), rec] }
+                      : c
+                  )
+                );
+                void fetchData();
+                showToast(
+                  'success',
+                  `Class recording "${rec.title}" saved to the Pending Recordings Box for review.`
+                );
+              }}
+              onMeetingEnded={async (info) => {
+                try {
+                  const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
+                  await fetch('/api/meetings/end', {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify(info),
+                  });
+                  await fetchData();
+                } catch {
+                  // Ignore non-fatal end telemetry
+                }
+              }}
+            />
+          ) : (
+            <section className="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8 py-16">
+              <div className="p-8 rounded-3xl bg-white dark:bg-[#0A192F]/90 border border-slate-200 dark:border-slate-800 shadow-lg space-y-4">
+                <p className="text-xs font-mono uppercase tracking-wider text-[#0284C7] dark:text-[#00F2FE]">
+                  Live Sanctuary Classroom
+                </p>
+                <h1 className="text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white">
+                  {currentUser ? 'Select a Live Class or Event to Join' : 'Sign In Required to Enter Classroom'}
+                </h1>
+                <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                  {currentUser
+                    ? 'Open the Schedule & Events page or your Portal dashboard and select any live cohort session to launch the Live Sanctuary Classroom.'
+                    : 'Please sign in with your academy student or faculty account before entering a live cohort room.'}
+                </p>
+                <div className="flex flex-wrap gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => handleNavigateWithLoader(currentUser ? 'schedule' : 'signin')}
+                    className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#00F2FE] to-[#10B981] text-slate-950 font-bold text-xs whitespace-nowrap"
+                  >
+                    {currentUser ? 'Open Schedule & Events' : 'Sign In to Join'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleNavigateWithLoader('home')}
+                    className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 font-semibold text-xs whitespace-nowrap"
+                  >
+                    Back to Home
+                  </button>
+                </div>
+              </div>
+            </section>
+          )
+        )}
+
         {/* TAB: STUDENT PORTAL */}
         {activeTab === 'student-portal' && (
-          <StudentPortal
-            currentUser={currentUser}
-            courses={courses}
-            events={calendarEvents}
-            customLogoUrl={settings.customLogoUrl}
-            theme={theme}
-            onToggleTheme={toggleTheme}
-            onJoinClassWithAttendance={handleJoinClassWithAttendance}
-            onJoinEventMeeting={handleJoinEventMeeting}
-            onEnroll={handleEnrollCourse}
-            onBrowseCourses={() => handleNavigateWithLoader('courses')}
-            onOpenCoursePage={handleOpenCoursePage}
-            onOpenAccountSettings={(tab = 'timezone') => {
-              setAccountSettingsTab(tab);
-              setAccountSettingsOpen(true);
-            }}
-            viewerStudentId={viewerStudentId || undefined}
-            viewerStudent={viewerStudent}
-            viewerProgress={viewerProgress}
-            onExitViewerMode={handleExitViewerMode}
-            onRefreshData={fetchData}
-          />
+          <Suspense fallback={<div className="min-h-[60vh]" />}>
+            <StudentPortal
+              currentUser={currentUser}
+              courses={courses}
+              events={calendarEvents}
+              customLogoUrl={settings.customLogoUrl}
+              theme={theme}
+              onToggleTheme={toggleTheme}
+              onJoinClassWithAttendance={handleJoinClassWithAttendance}
+              onJoinEventMeeting={handleJoinEventMeeting}
+              onEnroll={handleEnrollCourse}
+              onBrowseCourses={() => handleNavigateWithLoader('courses')}
+              onOpenCoursePage={handleOpenCoursePage}
+              onOpenAccountSettings={(tab = 'timezone') => {
+                setAccountSettingsTab(tab);
+                handleNavigateWithLoader('account-settings');
+              }}
+              viewerStudentId={viewerStudentId || undefined}
+              viewerStudent={viewerStudent}
+              viewerProgress={viewerProgress}
+              onExitViewerMode={handleExitViewerMode}
+              onRefreshData={fetchData}
+            />
+          </Suspense>
         )}
 
         {/* TAB: TEACHER PORTAL */}
         {activeTab === 'teacher-portal' && (currentUser?.role === 'teacher' || currentUser?.role === 'admin') && (
-          <TeacherPortal
-            currentUser={currentUser}
-            courses={courses}
-            events={calendarEvents}
-            customLogoUrl={settings.customLogoUrl}
-            theme={theme}
-            onToggleTheme={toggleTheme}
-            onCoursesUpdated={setCourses}
-            onCreateEvent={handleCreateEvent}
-            onDeleteEvent={handleDeleteEvent}
-            onStartMeeting={handleStartMeeting}
-            onAddRecording={handleAddRecording}
-            onUpdateRecording={handleUpdateRecording}
-            onDeleteRecording={handleDeleteRecording}
-            onSelectCourse={handleOpenCoursePage}
-            onRefreshData={fetchData}
-          />
+          <Suspense fallback={<div className="min-h-[60vh]" />}>
+            <TeacherPortal
+              currentUser={currentUser}
+              courses={courses}
+              events={calendarEvents}
+              customLogoUrl={settings.customLogoUrl}
+              theme={theme}
+              onToggleTheme={toggleTheme}
+              onCoursesUpdated={(nextCourses) => {
+                backendCourseIdsRef.current = new Set(nextCourses.map((c) => c.id));
+                hasBackendCoursesRef.current = true;
+                setCourses(nextCourses);
+              }}
+              onUpdateCourse={handleUpdateCourse}
+              onCreateEvent={handleCreateEvent}
+              onDeleteEvent={handleDeleteEvent}
+              onStartMeeting={handleStartMeeting}
+              onAddRecording={handleAddRecording}
+              onUpdateRecording={handleUpdateRecording}
+              onDeleteRecording={handleDeleteRecording}
+              onSelectCourse={handleOpenCoursePage}
+              onRefreshData={fetchData}
+            />
+          </Suspense>
         )}
 
         {/* TAB: ADMIN PORTAL */}
         {activeTab === 'admin-portal' && (
-          <AdminPortal
-            currentUser={currentUser}
-            courses={courses}
-            users={users}
-            events={calendarEvents}
-            moderationLogs={moderationLogs}
-            settings={settings}
-            onUpdateSettings={handleUpdateSettings}
-            onCreateCourse={handleCreateCourse}
-            onDeleteCourse={handleDeleteCourse}
-            onCoursesUpdated={setCourses}
-            onOpenStudentViewer={handleOpenStudentViewer}
-            onTriggerZoomWebhook={handleTriggerZoomWebhook}
-            onReviewModerationLog={handleReviewModerationLog}
-            onSeedSample={handleSeedSampleCourse}
-            onToggleStudentTester={handleToggleStudentTester}
-            onDeleteUser={handleDeleteUser}
-            onAddRecording={handleAddRecording}
-            onUpdateRecording={handleUpdateRecording}
-            onDeleteRecording={handleDeleteRecording}
-            onUpdateNavItems={handleUpdateNavItems}
-            onCreateEvent={handleCreateEvent}
-            onTogglePinEvent={handleTogglePinEvent}
-            onDeleteEvent={handleDeleteEvent}
-            onPreviewPinBoard={() => setPinBoardOpen(true)}
-            onStartMeeting={handleStartMeeting}
-            onRefreshData={fetchData}
-            adminSessionToken={adminSessionToken}
-          />
+          <Suspense fallback={<div className="min-h-[60vh]" />}>
+            <AdminPortal
+              currentUser={currentUser}
+              courses={courses}
+              users={users}
+              events={calendarEvents}
+              moderationLogs={moderationLogs}
+              settings={settings}
+              onUpdateSettings={handleUpdateSettings}
+              onCreateCourse={handleCreateCourse}
+              onUpdateCourse={handleUpdateCourse}
+              onDeleteCourse={handleDeleteCourse}
+              onCoursesUpdated={(nextCourses) => {
+                backendCourseIdsRef.current = new Set(nextCourses.map((c) => c.id));
+                hasBackendCoursesRef.current = true;
+                setCourses(nextCourses);
+              }}
+              onOpenStudentViewer={handleOpenStudentViewer}
+              onReviewModerationLog={handleReviewModerationLog}
+              onSeedSample={handleSeedSampleCourse}
+              onToggleStudentTester={handleToggleStudentTester}
+              onDeleteUser={handleDeleteUser}
+              onAddRecording={handleAddRecording}
+              onUpdateRecording={handleUpdateRecording}
+              onDeleteRecording={handleDeleteRecording}
+              onUpdateNavItems={handleUpdateNavItems}
+              onCreateEvent={handleCreateEvent}
+              onTogglePinEvent={handleTogglePinEvent}
+              onDeleteEvent={handleDeleteEvent}
+              onPreviewPinBoard={() => handleNavigateWithLoader('events-board')}
+              onStartMeeting={handleStartMeeting}
+              onRefreshData={fetchData}
+              adminSessionToken={adminSessionToken}
+            />
+          </Suspense>
         )}
 
         {/* TAB: COMMUNITY */}
@@ -2785,31 +3161,33 @@ export default function App() {
 
         {/* TAB: SIGN IN / SIGN UP DEDICATED FULL VIEW (Seerahverse Layout + Firebase Login) */}
         {(activeTab === 'signin' || activeTab === 'signup') && (
-          <AuthView
-            initialMode={activeTab === 'signup' ? 'signup' : 'signin'}
-            initialSignupType={signupType}
-            onSignupTypeChange={(nextType) => {
-              setSignupType(nextType);
-              if (activeTab === 'signup') {
-                updateBrowserUrl('signup', null, null, {
-                  signupType: nextType,
-                  replace: true,
-                });
-              }
-            }}
-            customLogoUrl={settings.customLogoUrl}
-            onAuthenticated={(u, token) => {
-              setCurrentUser(u);
-              currentUserRef.current = u;
-              if (u.preferredTheme === 'dark' || u.preferredTheme === 'light') {
-                setTheme(u.preferredTheme);
-              }
-              if (token) setAdminSessionToken(token);
-              if (u.role === 'admin') setSavedAdminUser(u);
-              void fetchData(u);
-            }}
-            onNavigateTab={(tab) => handleNavigateWithLoader(tab)}
-          />
+          <Suspense fallback={<div className="min-h-[60vh]" />}>
+            <AuthView
+              initialMode={activeTab === 'signup' ? 'signup' : 'signin'}
+              initialSignupType={signupType}
+              onSignupTypeChange={(nextType) => {
+                setSignupType(nextType);
+                if (activeTab === 'signup') {
+                  updateBrowserUrl('signup', null, null, {
+                    signupType: nextType,
+                    replace: true,
+                  });
+                }
+              }}
+              customLogoUrl={settings.customLogoUrl}
+              onAuthenticated={(u, token) => {
+                setCurrentUser(u);
+                currentUserRef.current = u;
+                if (u.preferredTheme === 'dark' || u.preferredTheme === 'light') {
+                  setTheme(u.preferredTheme);
+                }
+                if (token) setAdminSessionToken(token);
+                if (u.role === 'admin') setSavedAdminUser(u);
+                void fetchData(u);
+              }}
+              onNavigateTab={(tab) => handleNavigateWithLoader(tab)}
+            />
+          </Suspense>
         )}
 
         {/* CUSTOM DYNAMIC NAV BAR SECTION FALLBACK */}
@@ -2835,7 +3213,7 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setPinBoardOpen(true)}
+                  onClick={() => handleNavigateWithLoader('events-board')}
                   className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 font-semibold text-xs"
                 >
                   Open Events Pin Board
@@ -2939,166 +3317,108 @@ export default function App() {
         </div>
       )}
 
-      {/* 5. Modals & Floating Assistants */}
-      <EventsPinBoard
-        isOpen={pinBoardOpen}
-        events={calendarEvents}
-        courses={courses}
-        customLogoUrl={settings.customLogoUrl}
-        isAdmin={currentUser?.role === 'admin'}
-        isStaff={currentUser?.role === 'admin' || currentUser?.role === 'teacher'}
-        onClose={() => setPinBoardOpen(false)}
-        onSelectCourse={(c) => {
-          setPinBoardOpen(false);
-          handleOpenCoursePage(c);
-        }}
-        onTogglePinEvent={handleTogglePinEvent}
-        onDeleteEvent={handleDeleteEvent}
-        onManageEvents={() =>
-          handleNavigateWithLoader(
-            currentUser?.role === 'teacher' ? 'teacher-portal' : 'admin-portal'
-          )
-        }
-        onJoinEventMeeting={handleJoinEventMeeting}
-        onStartEventMeeting={handleStartEventMeeting}
-      />
-
-      {/* Interactive Faculty Biography & Instructor Reviews Modal */}
-      <FacultyProfileModal
-        faculty={selectedFacultyProfile}
-        courses={courses}
-        reviews={instructorReviews}
-        currentUser={currentUser}
-        onClose={() => setSelectedFacultyProfile(null)}
-        onSelectCourse={handleOpenCoursePage}
-        onSaveInstructorReview={handleSaveInstructorReview}
-        onDeleteInstructorReview={handleDeleteInstructorReview}
-        onNavigateAuth={(mode) => handleNavigateWithLoader(mode)}
-      />
-
-      {/* Built-in Live Sanctuary Classroom & Recording Studio Modal */}
-      {currentUser && (
-        <LiveClassroomModal
-          session={activeLiveSession}
-          currentUser={currentUser}
-          courses={courses}
-          onClose={() => setActiveLiveSession(null)}
-          onRecordingSaved={(courseId, rec) => {
-            setCourses((prev) =>
-              prev.map((c) =>
-                c.id === courseId
-                  ? { ...c, videoArchives: [...(c.videoArchives || []), rec] }
-                  : c
-              )
-            );
-            void fetchData();
-            showToast('success', `Class recording "${rec.title}" permanently saved to course archive.`);
-          }}
-          onMeetingEnded={async (info) => {
-            try {
-              const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-              await fetch('/api/meetings/end', {
-                method: 'POST',
-                headers,
-                body: JSON.stringify(info),
-              });
-              await fetchData();
-            } catch {
-              // Ignore non-fatal end telemetry
-            }
-          }}
-        />
-      )}
-
-      {/* Fallback Modal Auth (when invoked outside page routes) */}
-      {authModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/85 backdrop-blur-md overflow-y-auto">
-          <div className="relative w-full max-w-5xl my-8">
-            <button
-              type="button"
-              onClick={() => setAuthModalOpen(false)}
-              className="absolute top-4 right-4 z-30 p-2 rounded-xl text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 transition-colors"
-              aria-label="Close sign in window"
-            >
-              ✕
-            </button>
-            <AuthView
-              initialMode={authModalMode}
-              initialSignupType={signupType}
-              onSignupTypeChange={(nextType) => setSignupType(nextType)}
-              isModal={true}
-              customLogoUrl={settings.customLogoUrl}
-              onClose={() => setAuthModalOpen(false)}
-              onAuthenticated={(u, token) => {
-                setCurrentUser(u);
-                currentUserRef.current = u;
-                if (u.preferredTheme === 'dark' || u.preferredTheme === 'light') {
-                  setTheme(u.preferredTheme);
-                }
-                if (token) setAdminSessionToken(token);
-                if (u.role === 'admin') setSavedAdminUser(u);
-                void fetchData(u);
-              }}
-              onNavigateTab={(tab) => {
-                handleNavigateWithLoader(tab);
-                setAuthModalOpen(false);
-              }}
-            />
-          </div>
-        </div>
-      )}
-
-      {/* Account Settings Modal (Saved Timezone & Password Reset/Change) */}
-      <AccountSettingsModal
-        isOpen={accountSettingsOpen}
-        initialTab={accountSettingsTab}
-        currentUser={currentUser}
-        onClose={() => setAccountSettingsOpen(false)}
-        onUserUpdated={(updatedUser) => {
-          setCurrentUser(updatedUser);
-          currentUserRef.current = updatedUser;
-          setStoredCachedUser(updatedUser);
-          if (updatedUser.role === 'admin') {
-            setSavedAdminUser(updatedUser);
-          }
-        }}
-        onNotify={(kind, message) => showToast(kind, message)}
-      />
-
       {/* Navigation AI Assistant */}
       <NavigationAIAssistant
         onNavigateTab={(tab) => handleNavigateWithLoader(tab)}
         userRole={currentUser?.role || 'student'}
       />
 
-      {/* Footer */}
-      <footer className={`mt-20 border-t py-10 px-4 sm:px-6 lg:px-8 text-xs transition-colors ${
+      {/* Organized Footer */}
+      <footer className={`mt-20 border-t py-12 px-4 sm:px-6 lg:px-8 text-xs transition-colors ${
         isLight
           ? 'bg-white border-slate-200 text-slate-500'
           : 'bg-[#050C1A] border-slate-800/80 text-slate-400'
       }`}>
-        <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-4">
-          <div className="flex items-center gap-2">
-            <span className={`font-bold tracking-tight ${isLight ? 'text-slate-900' : 'text-white'}`}>
-              Deen Hijrah Academia
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>Classical &amp; Modern Cohorts</span>
-            <span aria-hidden="true">·</span>
-            <span className="font-mono text-[#0284C7] dark:text-[#00F2FE]">deenhijrahacademia.com</span>
+        <div className="max-w-7xl mx-auto grid grid-cols-1 md:grid-cols-12 gap-8">
+          <div className="md:col-span-5 space-y-2.5">
+            <div className="flex items-center gap-2">
+              <span className={`text-sm font-extrabold tracking-tight ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                Deen Hijrah Academia
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono text-[#0284C7] dark:text-[#00F2FE]">deenhijrahacademia.com</span>
+            </div>
+            <p className="text-xs leading-relaxed max-w-sm">
+              Classical Islamic scholarship with live cohorts, recorded lectures, study materials, and global timezone scheduling.
+            </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-4">
-            {publicNavLinks.map((item) => (
-              <button
-                key={item.key}
-                type="button"
-                onClick={() => handleNavigateWithLoader(item.key)}
-                className="hover:text-[#00F2FE] transition-colors whitespace-nowrap"
-              >
-                {item.label}
-              </button>
-            ))}
+          <div className="md:col-span-3 space-y-2.5">
+            <div className={`text-[11px] font-mono uppercase tracking-wider font-bold ${isLight ? 'text-slate-800' : 'text-slate-200'}`}>
+              Learning
+            </div>
+            <div className="flex flex-col items-start gap-2">
+              {(['courses', 'library', 'events', 'pre-register'] as const).map((key) => {
+                const match = publicNavLinks.find((item) => item.key === key);
+                const label =
+                  match?.label ||
+                  (key === 'events'
+                    ? 'Events & Schedule'
+                    : key === 'pre-register'
+                    ? 'Pre-Register'
+                    : key.charAt(0).toUpperCase() + key.slice(1));
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => handleNavigateWithLoader(key)}
+                    className="hover:text-[#0284C7] dark:hover:text-[#00F2FE] transition-colors whitespace-nowrap"
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="md:col-span-4 space-y-2.5">
+            <div className={`text-[11px] font-mono uppercase tracking-wider font-bold ${isLight ? 'text-slate-800' : 'text-slate-200'}`}>
+              Academy &amp; Support
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              {(['faculty', 'blogs', 'counseling', 'about', 'contact'] as const).map((key) => {
+                const match = publicNavLinks.find((item) => item.key === key);
+                const label =
+                  match?.label ||
+                  (key === 'blogs' ? 'Articles' : key.charAt(0).toUpperCase() + key.slice(1));
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => handleNavigateWithLoader(key)}
+                    className="text-left hover:text-[#0284C7] dark:hover:text-[#00F2FE] transition-colors whitespace-nowrap"
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+              {publicNavLinks
+                .filter(
+                  (item) =>
+                    ![
+                      'home',
+                      'courses',
+                      'library',
+                      'events',
+                      'pre-register',
+                      'faculty',
+                      'blogs',
+                      'counseling',
+                      'about',
+                      'contact',
+                    ].includes(item.key)
+                )
+                .map((item) => (
+                  <button
+                    key={item.key}
+                    type="button"
+                    onClick={() => handleNavigateWithLoader(item.key)}
+                    className="text-left hover:text-[#0284C7] dark:hover:text-[#00F2FE] transition-colors whitespace-nowrap"
+                  >
+                    {item.label}
+                  </button>
+                ))}
+            </div>
           </div>
         </div>
       </footer>

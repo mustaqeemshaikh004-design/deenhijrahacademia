@@ -19,15 +19,25 @@ import {
   UserCheck,
   Users,
   Video,
+  ExternalLink,
 } from 'lucide-react';
 import type { Course, EnrollmentIntakePayload, User } from '../types';
 import { resolveMediaSrc } from '../assets/fallbacks';
-import { formatToLocalTime } from '../utils/timezone';
+import {
+  COUNTRY_TIMEZONE_PRESETS,
+  formatScheduleWithUSReference,
+  formatToLocalTime,
+  getAvailableTimezones,
+  getUserTimezone,
+  resolveTimezoneForCountry,
+} from '../utils/timezone';
 import { BrandLogo } from './BrandLogo';
 import { auth, googleProvider, signInWithPopup } from '../firebase';
 import {
   buildVerifiedUserFromFirebase,
   formatFirebaseAuthError,
+  getFirebaseAuthorizedDomainHelp,
+  isUnauthorizedDomainError,
   parseApiJsonResponse,
   setStoredCachedUser,
   setStoredSessionToken,
@@ -58,6 +68,7 @@ interface RegistrationReceipt {
   gender: 'male' | 'female';
   country: string;
   city: string;
+  timezone: string;
   preferredLanguage: string;
   submittedAt: string;
 }
@@ -92,6 +103,9 @@ export const CourseRegistrationPage: React.FC<CourseRegistrationPageProps> = ({
   const [gender, setGender] = useState<'male' | 'female'>('male');
   const [country, setCountry] = useState('');
   const [city, setCity] = useState('');
+  const [studentTimezone, setStudentTimezone] = useState<string>(
+    () => currentUser?.timezone || getUserTimezone()
+  );
   const [educationBackground, setEducationBackground] = useState('');
   const [preferredLanguage, setPreferredLanguage] = useState<
     'English' | 'Urdu' | 'Hindi' | 'Bi-lingual' | 'Kashmiri'
@@ -116,8 +130,11 @@ export const CourseRegistrationPage: React.FC<CourseRegistrationPageProps> = ({
       );
       setEmail((prev) => (prev.trim() ? prev : currentUser.email || ''));
       setGender(currentUser.gender === 'female' ? 'female' : 'male');
+      if (currentUser.timezone) {
+        setStudentTimezone(currentUser.timezone);
+      }
     }
-  }, [currentUser?.id, currentUser?.email]);
+  }, [currentUser?.id, currentUser?.email, currentUser?.timezone]);
 
   const goToStep = (nextStep: RegistrationStep) => {
     setErrorMsg(null);
@@ -288,6 +305,7 @@ export const CourseRegistrationPage: React.FC<CourseRegistrationPageProps> = ({
         gender,
         country: country.trim(),
         city: city.trim(),
+        timezone: studentTimezone,
         educationBackground: educationBackground.trim(),
         preferredLanguage,
         motivation: motivation.trim(),
@@ -303,6 +321,7 @@ export const CourseRegistrationPage: React.FC<CourseRegistrationPageProps> = ({
         gender,
         country: country.trim(),
         city: city.trim(),
+        timezone: studentTimezone,
         preferredLanguage,
         submittedAt: new Date().toLocaleString(),
       });
@@ -538,9 +557,53 @@ export const CourseRegistrationPage: React.FC<CourseRegistrationPageProps> = ({
                     ) : null}
                   </div>
                   <span className="font-mono font-bold text-emerald-600 dark:text-emerald-400">
-                    Admission Active · Full Access Unlocked
+                    Admission Active · Clock: {submittedReceipt.timezone}
                   </span>
                 </div>
+
+                {course.schedules.length > 0 && (
+                  <div className="p-4 rounded-2xl bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/60 space-y-2.5 text-xs">
+                    <div className="font-bold text-slate-900 dark:text-white flex items-center justify-between gap-2">
+                      <span className="flex items-center gap-2">
+                        <CalendarClock className="w-4 h-4 text-[#0284C7] dark:text-[#00F2FE]" />
+                        <span>Assigned Weekly Class Schedule (Set to Your Country)</span>
+                      </span>
+                      <span className="font-mono text-[10px] text-[#0284C7] dark:text-[#00F2FE]">
+                        {submittedReceipt.timezone}
+                      </span>
+                    </div>
+                    <div className="space-y-2">
+                      {course.schedules.map((sch) => {
+                        const dual = formatScheduleWithUSReference({
+                          timeUtcOrIso: sch.timeUtc,
+                          dayOfWeek: sch.dayOfWeek,
+                          dateStr: sch.dateStr,
+                          sourceTimezone: sch.sourceTimezone,
+                          sourceTime: sch.sourceTime,
+                          durationMinutes: sch.durationMinutes,
+                          isLiveNow: sch.isLiveNow,
+                          targetTimezone: submittedReceipt.timezone,
+                        });
+                        return (
+                          <div
+                            key={sch.id}
+                            className="p-2.5 rounded-xl bg-white/80 dark:bg-slate-950/70 border border-sky-200/70 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-1.5"
+                          >
+                            <div>
+                              <div className="font-bold text-slate-900 dark:text-white">{sch.title}</div>
+                              <div className="font-mono text-emerald-700 dark:text-emerald-400 font-semibold">
+                                Your Local Time: {dual.localDayStr}, {dual.localTimeStr} ({dual.studentTzShort})
+                              </div>
+                            </div>
+                            <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                              American Time: {dual.usDayStr}, {dual.usTimeStr} ({dual.usTzShort})
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
 
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                   <button
@@ -841,22 +904,40 @@ export const CourseRegistrationPage: React.FC<CourseRegistrationPageProps> = ({
                         </p>
 
                         {course.schedules.length > 0 && (
-                          <div className="p-4 rounded-2xl bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/60 space-y-2 text-xs">
+                          <div className="p-4 rounded-2xl bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/60 space-y-2.5 text-xs">
                             <div className="font-bold text-slate-900 dark:text-white flex items-center gap-2">
                               <CalendarClock className="w-4 h-4 text-[#0284C7] dark:text-[#00F2FE]" />
-                              <span>Upcoming Live Session Schedule</span>
+                              <span>Upcoming Live Session Schedule (Auto-Converted to Your Country)</span>
                             </div>
-                            <div className="text-slate-600 dark:text-slate-300 font-mono">
-                              {course.schedules[0].title} ·{' '}
-                              {formatToLocalTime(
-                                course.schedules[0].timeUtc,
-                                course.schedules[0].dayOfWeek
-                              ).localDayStr}{' '}
-                              at{' '}
-                              {formatToLocalTime(
-                                course.schedules[0].timeUtc,
-                                course.schedules[0].dayOfWeek
-                              ).localTimeStr}
+                            <div className="space-y-2">
+                              {course.schedules.map((sch) => {
+                                const dual = formatScheduleWithUSReference({
+                                  timeUtcOrIso: sch.timeUtc,
+                                  dayOfWeek: sch.dayOfWeek,
+                                  dateStr: sch.dateStr,
+                                  sourceTimezone: sch.sourceTimezone,
+                                  sourceTime: sch.sourceTime,
+                                  durationMinutes: sch.durationMinutes,
+                                  isLiveNow: sch.isLiveNow,
+                                  targetTimezone: studentTimezone,
+                                });
+                                return (
+                                  <div
+                                    key={sch.id}
+                                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-slate-700 dark:text-slate-200 font-mono"
+                                  >
+                                    <div>
+                                      <span className="font-semibold">{sch.title}</span>:{' '}
+                                      <span className="text-[#0284C7] dark:text-[#00F2FE] font-bold">
+                                        {dual.localDayStr} · {dual.localTimeStr} ({dual.studentTzShort})
+                                      </span>
+                                    </div>
+                                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                      US Ref: {dual.usDayStr} {dual.usTimeStr} {dual.usTzShort}
+                                    </span>
+                                  </div>
+                                );
+                              })}
                             </div>
                           </div>
                         )}
@@ -1023,15 +1104,26 @@ export const CourseRegistrationPage: React.FC<CourseRegistrationPageProps> = ({
 
                           <div>
                             <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                              Country
+                              Country <span className="text-rose-500">*</span>
                             </label>
                             <input
                               type="text"
+                              list="enroll-country-presets"
                               value={country}
-                              onChange={(e) => setCountry(e.target.value)}
-                              placeholder="e.g. United Kingdom"
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setCountry(val);
+                                const resolved = resolveTimezoneForCountry(val, city);
+                                if (resolved) setStudentTimezone(resolved);
+                              }}
+                              placeholder="e.g. Pakistan, United Kingdom, USA"
                               className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
                             />
+                            <datalist id="enroll-country-presets">
+                              {COUNTRY_TIMEZONE_PRESETS.map((p) => (
+                                <option key={p.country} value={p.country} />
+                              ))}
+                            </datalist>
                           </div>
 
                           <div>
@@ -1041,10 +1133,71 @@ export const CourseRegistrationPage: React.FC<CourseRegistrationPageProps> = ({
                             <input
                               type="text"
                               value={city}
-                              onChange={(e) => setCity(e.target.value)}
-                              placeholder="e.g. London"
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setCity(val);
+                                const resolved = resolveTimezoneForCountry(country, val);
+                                if (resolved) setStudentTimezone(resolved);
+                              }}
+                              placeholder="e.g. London, Karachi, Chicago"
                               className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
                             />
+                          </div>
+
+                          <div className="sm:col-span-2">
+                            <label className="block font-semibold text-slate-700 dark:text-slate-300 mb-1.5 flex items-center justify-between gap-2">
+                              <span>Your Local Class Timezone (Auto-Sets Schedule on Enrollment)</span>
+                              <span className="text-[11px] font-mono text-[#0284C7] dark:text-[#00F2FE]">
+                                {studentTimezone}
+                              </span>
+                            </label>
+                            <select
+                              value={studentTimezone}
+                              onChange={(e) => setStudentTimezone(e.target.value)}
+                              className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
+                            >
+                              {getAvailableTimezones().map((tz) => (
+                                <option key={tz.id} value={tz.id}>
+                                  {tz.label}
+                                </option>
+                              ))}
+                            </select>
+
+                            {course.schedules.length > 0 && (
+                              <div className="mt-2.5 p-3.5 rounded-xl bg-sky-50/80 dark:bg-sky-950/35 border border-sky-200 dark:border-sky-800/60 space-y-1.5">
+                                <div className="text-[11px] font-bold text-slate-800 dark:text-white flex items-center gap-1.5">
+                                  <Globe className="w-3.5 h-3.5 text-[#0284C7] dark:text-[#00F2FE]" />
+                                  <span>Live Timezone Schedule Preview ({country.trim() || studentTimezone})</span>
+                                </div>
+                                {course.schedules.map((sch) => {
+                                  const dual = formatScheduleWithUSReference({
+                                    timeUtcOrIso: sch.timeUtc,
+                                    dayOfWeek: sch.dayOfWeek,
+                                    dateStr: sch.dateStr,
+                                    sourceTimezone: sch.sourceTimezone,
+                                    sourceTime: sch.sourceTime,
+                                    durationMinutes: sch.durationMinutes,
+                                    targetTimezone: studentTimezone,
+                                  });
+                                  return (
+                                    <div
+                                      key={sch.id}
+                                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-[11px] font-mono"
+                                    >
+                                      <span className="text-slate-600 dark:text-slate-300">
+                                        {sch.title} · US Class Time:{' '}
+                                        <strong className="text-slate-900 dark:text-white">
+                                          {dual.usDayStr} {dual.usTimeStr} ({dual.usTzShort})
+                                        </strong>
+                                      </span>
+                                      <span className="text-emerald-700 dark:text-emerald-400 font-bold">
+                                        → Your Exact Time: {dual.localDayStr} {dual.localTimeStr} ({dual.studentTzShort})
+                                      </span>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
                           </div>
 
                           <div>
@@ -1092,8 +1245,27 @@ export const CourseRegistrationPage: React.FC<CourseRegistrationPageProps> = ({
                         </div>
 
                         {errorMsg && (
-                          <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/70 border border-rose-200 dark:border-rose-500/40 text-rose-700 dark:text-rose-300">
-                            {errorMsg}
+                          <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/70 border border-rose-200 dark:border-rose-500/40 text-xs text-rose-700 dark:text-rose-300 space-y-2">
+                            <div>{errorMsg}</div>
+                            {isUnauthorizedDomainError(errorMsg) && (() => {
+                              const help = getFirebaseAuthorizedDomainHelp();
+                              return (
+                                <div className="pt-1 flex flex-wrap items-center gap-2 text-[11px]">
+                                  <a
+                                    href={help.consoleUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#0284C7] text-white font-semibold hover:bg-[#0369A1]"
+                                  >
+                                    <span>Add {help.hostname} in Firebase Auth Settings</span>
+                                    <ExternalLink className="w-3 h-3" />
+                                  </a>
+                                  <span className="text-slate-600 dark:text-slate-300">
+                                    Or simply enter your details in the form above directly.
+                                  </span>
+                                </div>
+                              );
+                            })()}
                           </div>
                         )}
 

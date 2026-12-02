@@ -5,7 +5,6 @@ import {
   Eye,
   EyeOff,
   ArrowLeft,
-  ArrowRight,
   Sparkles,
   BookOpen,
   Globe,
@@ -19,6 +18,9 @@ import {
   Award,
   Phone,
   MapPin,
+  Copy,
+  Check,
+  ExternalLink,
 } from 'lucide-react';
 import type { User, UserGender } from '../types';
 import { SymbolicAvatar } from './SymbolicAvatar';
@@ -31,8 +33,16 @@ import {
   formatFirebaseAuthError,
   parseApiJsonResponse,
   buildVerifiedUserFromFirebase,
+  isUnauthorizedDomainError,
+  getFirebaseAuthorizedDomainHelp,
 } from '../services/firebaseService';
-import { setSavedTimezonePreference, getSavedTimezonePreference } from '../utils/timezone';
+import {
+  COUNTRY_TIMEZONE_PRESETS,
+  getAvailableTimezones,
+  getSavedTimezonePreference,
+  resolveTimezoneForCountry,
+  setSavedTimezonePreference,
+} from '../utils/timezone';
 
 interface AuthViewProps {
   initialMode?: 'signin' | 'signup';
@@ -54,20 +64,31 @@ const EXPERTISE_TRACKS = [
   'Aqidah & Tazkiyah',
 ];
 
-const QUICK_TIMEZONES = [
-  'UTC',
-  'America/New_York',
-  'America/Chicago',
-  'America/Los_Angeles',
-  'Europe/London',
-  'Europe/Paris',
-  'Asia/Riyadh',
-  'Asia/Dubai',
-  'Asia/Karachi',
-  'Asia/Kolkata',
-  'Asia/Kuala_Lumpur',
-  'Australia/Sydney',
-];
+const QUICK_TIMEZONES = Array.from(
+  new Set([
+    'UTC',
+    'America/New_York',
+    'America/Chicago',
+    'America/Denver',
+    'America/Los_Angeles',
+    'America/Toronto',
+    'Europe/London',
+    'Europe/Paris',
+    'Europe/Berlin',
+    'Europe/Istanbul',
+    'Africa/Cairo',
+    'Asia/Riyadh',
+    'Asia/Dubai',
+    'Asia/Karachi',
+    'Asia/Kolkata',
+    'Asia/Dhaka',
+    'Asia/Kuala_Lumpur',
+    'Asia/Jakarta',
+    'Asia/Singapore',
+    'Australia/Sydney',
+    ...getAvailableTimezones().slice(0, 30).map((t) => t.id),
+  ])
+);
 
 export const AuthView: React.FC<AuthViewProps> = ({
   initialMode = 'signin',
@@ -93,6 +114,10 @@ export const AuthView: React.FC<AuthViewProps> = ({
   const [showForgotHelp, setShowForgotHelp] = useState(false);
   const [resetTab, setResetTab] = useState<'existing' | 'email'>('existing');
   const [resetEmail, setResetEmail] = useState('');
+  const [resetFirstName, setResetFirstName] = useState('');
+  const [resetLastName, setResetLastName] = useState('');
+  const [resetVerifiedToken, setResetVerifiedToken] = useState('');
+  const [resetVerifiedName, setResetVerifiedName] = useState('');
   const [resetCurrentPassword, setResetCurrentPassword] = useState('');
   const [resetNewPassword, setResetNewPassword] = useState('');
   const [resetConfirmPassword, setResetConfirmPassword] = useState('');
@@ -137,8 +162,11 @@ export const AuthView: React.FC<AuthViewProps> = ({
 
   // Feedback State
   const [errorMsg, setErrorMsg] = useState('');
+  const [copiedDomain, setCopiedDomain] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [successNotice, setSuccessNotice] = useState<string | null>(null);
+  const domainHelp = getFirebaseAuthorizedDomainHelp();
+  const isDomainAuthError = isUnauthorizedDomainError(errorMsg);
 
   const firstSlug = firstName.trim().toLowerCase().replace(/[^a-z0-9]/g, '') || 'scholar';
   const lastSlug = lastName.trim().toLowerCase().replace(/[^a-z0-9]/g, '') || 'member';
@@ -276,6 +304,112 @@ export const AuthView: React.FC<AuthViewProps> = ({
     }
   };
 
+  const handleVerifyIdentityForReset = async () => {
+    setResetFeedback(null);
+    const emailTarget = (resetEmail || signInEmail).trim().toLowerCase();
+    if (!emailTarget || !resetFirstName.trim() || !resetLastName.trim()) {
+      setResetFeedback({
+        kind: 'error',
+        text: 'Please enter your registered email address, first name, and last name.',
+      });
+      return;
+    }
+    setResetBusy(true);
+    try {
+      const res = await fetch('/api/auth/forgot-password/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: emailTarget,
+          firstName: resetFirstName.trim(),
+          lastName: resetLastName.trim(),
+        }),
+      });
+      const parsed = await parseApiJsonResponse<{
+        verified?: boolean;
+        resetToken?: string;
+        accountName?: string;
+        error?: string;
+      }>(res, 'Unable to verify your account identity.');
+
+      if (!parsed.ok || !parsed.data?.resetToken) {
+        throw new Error(parsed.errorMessage || 'Account verification failed.');
+      }
+
+      setResetVerifiedToken(parsed.data.resetToken);
+      setResetVerifiedName(parsed.data.accountName || `${resetFirstName} ${resetLastName}`.trim());
+      setResetNewPassword('');
+      setResetConfirmPassword('');
+      setResetFeedback({
+        kind: 'success',
+        text: `Identity verified for ${parsed.data.accountName || emailTarget}. Enter your new password below (valid for 15 minutes).`,
+      });
+    } catch (err: unknown) {
+      setResetFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Unable to verify identity.',
+      });
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
+  const handleCompleteIdentityReset = async () => {
+    setResetFeedback(null);
+    const emailTarget = (resetEmail || signInEmail).trim().toLowerCase();
+    if (!resetVerifiedToken || !emailTarget) {
+      setResetFeedback({ kind: 'error', text: 'Please verify your identity first.' });
+      return;
+    }
+    if (resetNewPassword.trim().length < 6) {
+      setResetFeedback({ kind: 'error', text: 'New password must be at least 6 characters long.' });
+      return;
+    }
+    if (resetNewPassword !== resetConfirmPassword) {
+      setResetFeedback({ kind: 'error', text: 'New password and confirmation do not match.' });
+      return;
+    }
+    setResetBusy(true);
+    try {
+      const res = await fetch('/api/auth/forgot-password/complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: emailTarget,
+          resetToken: resetVerifiedToken,
+          newPassword: resetNewPassword.trim(),
+        }),
+      });
+      const parsed = await parseApiJsonResponse<{ success?: boolean; message?: string; error?: string }>(
+        res,
+        'Unable to save new password.'
+      );
+      if (!parsed.ok) {
+        throw new Error(parsed.errorMessage || 'Unable to save new password.');
+      }
+
+      setSignInEmail(emailTarget);
+      setSignInPassword('');
+      setResetVerifiedToken('');
+      setResetVerifiedName('');
+      setResetFirstName('');
+      setResetLastName('');
+      setResetNewPassword('');
+      setResetConfirmPassword('');
+      setResetFeedback({
+        kind: 'success',
+        text: parsed.data?.message || 'Password updated! Sign in above with your new password.',
+      });
+    } catch (err: unknown) {
+      setResetFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Unable to complete password reset.',
+      });
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
   const handleSendResetEmail = async (e: React.FormEvent) => {
     e.preventDefault();
     setResetFeedback(null);
@@ -292,12 +426,12 @@ export const AuthView: React.FC<AuthViewProps> = ({
       await sendPasswordResetEmail(auth, emailTarget);
       setResetFeedback({
         kind: 'success',
-        text: `If ${emailTarget} uses email/password Firebase sign-in, a reset link has been sent. Google users should sign in with Google below; new student accounts default to key 6789.`,
+        text: `Firebase reset link sent if ${emailTarget} uses email/password auth. Institutional SQL accounts can use the Verify Identity form right above.`,
       });
     } catch {
       setResetFeedback({
         kind: 'success',
-        text: `For Google accounts, click "Continue with Google" below. Newly onboarded student accounts use default key 6789 (which you can change anytime via "Using Existing Password"), or write to admissions@deenhijrahacademia.edu.`,
+        text: `For institutional accounts, use the First & Last Name verification above to reset immediately. Google accounts should click "Continue with Google" below.`,
       });
     } finally {
       setResetBusy(false);
@@ -633,8 +767,49 @@ export const AuthView: React.FC<AuthViewProps> = ({
           </div>
 
           {errorMsg && (
-            <div className="mb-5 p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/80 border border-rose-200 dark:border-rose-500/50 text-xs text-rose-700 dark:text-rose-200">
-              {errorMsg}
+            <div className="mb-5 p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/80 border border-rose-200 dark:border-rose-500/50 text-xs text-rose-700 dark:text-rose-200 space-y-2.5">
+              <div>{errorMsg}</div>
+              {isDomainAuthError && (
+                <div className="p-3 rounded-lg bg-white/90 dark:bg-slate-900/90 border border-rose-200/80 dark:border-rose-700/60 text-[11px] text-slate-700 dark:text-slate-200 space-y-2">
+                  <div className="font-bold text-slate-900 dark:text-white">
+                    Enable Google Sign-In on this domain in 1 step:
+                  </div>
+                  <ol className="list-decimal list-inside space-y-1 text-slate-600 dark:text-slate-300">
+                    <li>Open Firebase Console Authentication Settings for project <span className="font-mono font-semibold">{domainHelp.projectId}</span>.</li>
+                    <li>Scroll to <strong>Authorized domains</strong>, click <strong>Add domain</strong>, and paste:</li>
+                  </ol>
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <code className="px-2 py-1 rounded bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono text-[11px] text-slate-900 dark:text-[#00F2FE]">
+                      {domainHelp.hostname}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(domainHelp.hostname).then(() => {
+                          setCopiedDomain(true);
+                          setTimeout(() => setCopiedDomain(false), 2000);
+                        }).catch(() => {});
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-200/80 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-[11px] font-semibold text-slate-800 dark:text-white transition-colors"
+                    >
+                      {copiedDomain ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                      <span>{copiedDomain ? 'Copied' : 'Copy Domain'}</span>
+                    </button>
+                    <a
+                      href={domainHelp.consoleUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#0284C7] hover:bg-[#0369A1] text-white text-[11px] font-semibold transition-colors"
+                    >
+                      <span>Open Firebase Authorized Domains</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  </div>
+                  <div className="text-[11px] text-emerald-700 dark:text-emerald-300 pt-0.5">
+                    Tip: Email &amp; Password Sign-In / Create Account above works immediately without waiting for domain authorization.
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -823,26 +998,107 @@ export const AuthView: React.FC<AuthViewProps> = ({
                       </div>
                     ) : (
                       <div className="space-y-2.5 text-xs">
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                          Enter your registered email to request a password reset email, or use{' '}
-                          <strong>Continue with Google</strong> below if you enrolled via Google.
-                        </p>
-                        <input
-                          type="email"
-                          value={resetEmail || signInEmail}
-                          onChange={(e) => setResetEmail(e.target.value)}
-                          placeholder="name@example.com"
-                          className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:border-[#00F2FE]"
-                        />
-                        <button
-                          type="button"
-                          disabled={resetBusy}
-                          onClick={handleSendResetEmail}
-                          className="w-full py-2 px-3 rounded-xl text-xs font-semibold text-slate-900 dark:text-white bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-600 transition-colors flex items-center justify-center gap-1.5 disabled:opacity-50"
-                        >
-                          {resetBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                          <span>Send Reset Instructions</span>
-                        </button>
+                        {!resetVerifiedToken ? (
+                          <>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                              Verify your registered <strong>Email, First Name &amp; Last Name</strong> to reset your student/instructor password immediately, or request a Firebase email link.
+                            </p>
+                            <input
+                              type="email"
+                              value={resetEmail || signInEmail}
+                              onChange={(e) => setResetEmail(e.target.value)}
+                              placeholder="Registered email (name@example.com)"
+                              className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:border-[#00F2FE]"
+                            />
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              <input
+                                type="text"
+                                value={resetFirstName}
+                                onChange={(e) => setResetFirstName(e.target.value)}
+                                placeholder="Registered first name"
+                                className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:border-[#00F2FE]"
+                              />
+                              <input
+                                type="text"
+                                value={resetLastName}
+                                onChange={(e) => setResetLastName(e.target.value)}
+                                placeholder="Registered last name"
+                                className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:border-[#00F2FE]"
+                              />
+                            </div>
+                            <div className="flex flex-col sm:flex-row gap-2">
+                              <button
+                                type="button"
+                                disabled={resetBusy}
+                                onClick={handleVerifyIdentityForReset}
+                                className="flex-1 py-2 px-3 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all flex items-center justify-center gap-1.5 disabled:opacity-50"
+                              >
+                                {resetBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                                <span>Verify &amp; Reset Now</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={resetBusy}
+                                onClick={handleSendResetEmail}
+                                className="py-2 px-3 rounded-xl text-xs font-semibold text-slate-900 dark:text-white bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-300 dark:border-slate-600 transition-colors flex items-center justify-center gap-1.5 disabled:opacity-50"
+                              >
+                                <span>Send Firebase Email</span>
+                              </button>
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-[11px] text-emerald-700 dark:text-emerald-300 flex items-center justify-between gap-2">
+                              <span>
+                                Verified: <strong>{resetVerifiedName}</strong>
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setResetVerifiedToken('');
+                                  setResetFeedback(null);
+                                }}
+                                className="underline text-[10px]"
+                              >
+                                Change
+                              </button>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              <input
+                                type={showResetPasswords ? 'text' : 'password'}
+                                value={resetNewPassword}
+                                onChange={(e) => setResetNewPassword(e.target.value)}
+                                placeholder="New password (min 6 chars)"
+                                className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:border-[#00F2FE]"
+                              />
+                              <input
+                                type={showResetPasswords ? 'text' : 'password'}
+                                value={resetConfirmPassword}
+                                onChange={(e) => setResetConfirmPassword(e.target.value)}
+                                placeholder="Confirm new password"
+                                className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:border-[#00F2FE]"
+                              />
+                            </div>
+                            <div className="flex items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setShowResetPasswords((v) => !v)}
+                                className="text-[11px] text-slate-500 hover:text-slate-800 dark:hover:text-white"
+                              >
+                                {showResetPasswords ? 'Hide passwords' : 'Show passwords'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={resetBusy}
+                                onClick={handleCompleteIdentityReset}
+                                className="py-2 px-4 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all flex items-center justify-center gap-1.5 disabled:opacity-50"
+                              >
+                                {resetBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                                <span>Set New Password</span>
+                              </button>
+                            </div>
+                          </>
+                        )}
                       </div>
                     )}
 
@@ -1195,18 +1451,29 @@ export const AuthView: React.FC<AuthViewProps> = ({
                   <div>
                     <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1 flex items-center gap-1">
                       <MapPin className="w-3 h-3 text-[#10B981]" />
-                      <span>Country &amp; City</span>
+                      <span>Country (Auto-Sets Clock)</span>
                     </label>
                     <input
                       type="text"
-                      value={country ? (city ? `${city}, ${country}` : country) : city}
+                      list="auth-country-presets"
+                      value={country}
                       onChange={(e) => {
-                        setCountry(e.target.value);
+                        const val = e.target.value;
+                        setCountry(val);
                         setCity('');
+                        const autoTz = resolveTimezoneForCountry(val);
+                        if (autoTz) {
+                          setTimezonePref(autoTz);
+                        }
                       }}
-                      placeholder="e.g. London, UK"
+                      placeholder="e.g. Pakistan, UK, USA"
                       className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700/80 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#00F2FE]"
                     />
+                    <datalist id="auth-country-presets">
+                      {COUNTRY_TIMEZONE_PRESETS.map((p) => (
+                        <option key={p.country} value={p.country} />
+                      ))}
+                    </datalist>
                   </div>
                   <div>
                     <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1 flex items-center gap-1">

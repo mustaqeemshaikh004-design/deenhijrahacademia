@@ -13,6 +13,8 @@ import {
   Video,
   Pin,
   CheckCheck,
+  ChevronDown,
+  LayoutDashboard,
 } from 'lucide-react';
 import { SymbolicAvatar } from './SymbolicAvatar';
 import { LiveTimezoneClock } from './LiveTimezoneClock';
@@ -48,23 +50,51 @@ const RESTRICTED_NAV_KEYS = new Set([
 export const DEFAULT_SEERAHVERSE_LINKS: CustomNavItem[] = [
   { id: '1', key: 'home', label: 'Home', isSystem: true },
   { id: '2', key: 'courses', label: 'Courses', isSystem: true },
-  { id: '3', key: 'pre-register', label: 'Pre-Register', isSystem: true },
-  { id: '4', key: 'faculty', label: 'Faculty', isSystem: true },
-  { id: '5', key: 'blogs', label: 'Articles', isSystem: true },
-  { id: '6', key: 'counseling', label: 'Counseling', isSystem: true },
-  { id: '7', key: 'about', label: 'About', isSystem: true },
-  { id: '8', key: 'contact', label: 'Contact', isSystem: true },
+  { id: '3', key: 'library', label: 'Library', isSystem: true },
+  { id: '4', key: 'blogs', label: 'Articles', isSystem: true },
+  { id: '5', key: 'faculty', label: 'Faculty', isSystem: true },
+  { id: '6', key: 'about', label: 'About', isSystem: true },
+  { id: '7', key: 'events', label: 'Events', isSystem: true },
+  { id: '8', key: 'pre-register', label: 'Pre-Register', isSystem: true },
+  { id: '9', key: 'counseling', label: 'Counseling', isSystem: true },
+  { id: '10', key: 'contact', label: 'Contact', isSystem: true },
 ];
 
+const PRIMARY_NAV_KEYS = new Set(['home', 'courses', 'library', 'blogs', 'faculty', 'about']);
 const LEGACY_DEFAULT_KEYS = ['home', 'courses', 'blogs', 'faculty', 'about', 'contact'];
+const LEGACY_8_KEYS = [
+  'home',
+  'courses',
+  'pre-register',
+  'faculty',
+  'blogs',
+  'counseling',
+  'about',
+  'contact',
+];
+const LEGACY_9_KEYS = [
+  'home',
+  'courses',
+  'library',
+  'pre-register',
+  'faculty',
+  'blogs',
+  'counseling',
+  'about',
+  'contact',
+];
 
 export function resolvePublicNavLinks(customNavItems?: CustomNavItem[]): CustomNavItem[] {
   let rawLinks =
     customNavItems && customNavItems.length > 0 ? customNavItems : DEFAULT_SEERAHVERSE_LINKS;
 
   if (
-    rawLinks.length === LEGACY_DEFAULT_KEYS.length &&
-    rawLinks.every((item, idx) => item.key.toLowerCase() === LEGACY_DEFAULT_KEYS[idx])
+    (rawLinks.length === LEGACY_DEFAULT_KEYS.length &&
+      rawLinks.every((item, idx) => item.key.toLowerCase() === LEGACY_DEFAULT_KEYS[idx])) ||
+    (rawLinks.length === LEGACY_8_KEYS.length &&
+      rawLinks.every((item, idx) => item.key.toLowerCase() === LEGACY_8_KEYS[idx])) ||
+    (rawLinks.length === LEGACY_9_KEYS.length &&
+      rawLinks.every((item, idx) => item.key.toLowerCase() === LEGACY_9_KEYS[idx]))
   ) {
     rawLinks = DEFAULT_SEERAHVERSE_LINKS;
   }
@@ -109,11 +139,13 @@ export const Navbar: React.FC<NavbarProps> = ({
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [notifMenuOpen, setNotifMenuOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const profileRef = useRef<HTMLDivElement | null>(null);
   const notifRef = useRef<HTMLDivElement | null>(null);
+  const moreRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!profileMenuOpen && !notifMenuOpen) return;
+    if (!profileMenuOpen && !notifMenuOpen && !moreMenuOpen) return;
     const handleOutside = (e: MouseEvent) => {
       if (profileMenuOpen && profileRef.current && !profileRef.current.contains(e.target as Node)) {
         setProfileMenuOpen(false);
@@ -121,11 +153,15 @@ export const Navbar: React.FC<NavbarProps> = ({
       if (notifMenuOpen && notifRef.current && !notifRef.current.contains(e.target as Node)) {
         setNotifMenuOpen(false);
       }
+      if (moreMenuOpen && moreRef.current && !moreRef.current.contains(e.target as Node)) {
+        setMoreMenuOpen(false);
+      }
     };
     const handleEsc = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setProfileMenuOpen(false);
         setNotifMenuOpen(false);
+        setMoreMenuOpen(false);
       }
     };
     document.addEventListener('mousedown', handleOutside);
@@ -134,15 +170,18 @@ export const Navbar: React.FC<NavbarProps> = ({
       document.removeEventListener('mousedown', handleOutside);
       document.removeEventListener('keydown', handleEsc);
     };
-  }, [profileMenuOpen, notifMenuOpen]);
+  }, [profileMenuOpen, notifMenuOpen, moreMenuOpen]);
 
-  // Never display Admin, Teacher, or Portal links in the top navbar
+  // Never display Admin, Teacher, or Portal links in the public link bar
   const navLinks = resolvePublicNavLinks(customNavItems);
+  const primaryNavLinks = navLinks.filter((l) => PRIMARY_NAV_KEYS.has(l.key.toLowerCase()));
+  const secondaryNavLinks = navLinks.filter((l) => !PRIMARY_NAV_KEYS.has(l.key.toLowerCase()));
 
   const handleNavClick = (key: string) => {
     setActiveTab(key);
     setMobileMenuOpen(false);
     setProfileMenuOpen(false);
+    setMoreMenuOpen(false);
   };
 
   const handleOpenDashboard = () => {
@@ -155,6 +194,19 @@ export const Navbar: React.FC<NavbarProps> = ({
       handleNavClick('student-portal');
     }
   };
+
+  const portalTabKey =
+    currentUser?.role === 'admin'
+      ? 'admin-portal'
+      : currentUser?.role === 'teacher'
+      ? 'teacher-portal'
+      : 'student-portal';
+  const portalButtonLabel =
+    currentUser?.role === 'admin'
+      ? 'Admin Portal'
+      : currentUser?.role === 'teacher'
+      ? 'Teacher Portal'
+      : 'My Portal';
 
   const isLight = theme === 'light';
   const roleLabel =
@@ -197,19 +249,21 @@ export const Navbar: React.FC<NavbarProps> = ({
           </button>
         </div>
 
-        {/* Zone 2: SeerahVerse Single-Row Public Navigation Links */}
+        {/* Zone 2: Clean Single-Row Navigation (Core Links + More Menu) */}
         <nav className="hidden lg:flex items-center gap-1 xl:gap-2 text-[13px] font-medium shrink-0">
-          {navLinks.map((link) => {
+          {primaryNavLinks.map((link) => {
             const isActive =
               activeTab === link.key ||
               (link.key === 'blogs' && activeTab === 'blog-detail') ||
-              (link.key === 'courses' && (activeTab === 'course-detail' || activeTab === 'course-registration'));
+              (link.key === 'courses' &&
+                (activeTab === 'course-detail' || activeTab === 'course-registration')) ||
+              (link.key === 'faculty' && activeTab === 'faculty-profile');
             return (
               <button
                 key={link.key}
                 type="button"
                 onClick={() => handleNavClick(link.key)}
-                className={`px-2 xl:px-2.5 py-2 border-b-2 whitespace-nowrap shrink-0 transition-colors ${
+                className={`px-2.5 xl:px-3 py-2 border-b-2 whitespace-nowrap shrink-0 transition-colors ${
                   isActive
                     ? isLight
                       ? 'border-[#0284C7] text-[#0284C7] font-bold'
@@ -223,10 +277,103 @@ export const Navbar: React.FC<NavbarProps> = ({
               </button>
             );
           })}
+
+          {secondaryNavLinks.length > 0 && (
+            <div className="relative shrink-0" ref={moreRef}>
+              <button
+                type="button"
+                onClick={() => {
+                  setProfileMenuOpen(false);
+                  setNotifMenuOpen(false);
+                  setMoreMenuOpen((prev) => !prev);
+                }}
+                aria-expanded={moreMenuOpen}
+                className={`inline-flex items-center gap-1 px-2.5 py-2 border-b-2 whitespace-nowrap shrink-0 transition-colors ${
+                  secondaryNavLinks.some(
+                    (l) =>
+                      activeTab === l.key ||
+                      (l.key === 'events' &&
+                        (activeTab === 'schedule' || activeTab === 'events-board'))
+                  )
+                    ? isLight
+                      ? 'border-[#0284C7] text-[#0284C7] font-bold'
+                      : 'border-[#00F2FE] text-[#00F2FE] font-bold'
+                    : isLight
+                    ? 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
+                    : 'border-transparent text-slate-300 hover:text-white hover:border-slate-600'
+                }`}
+              >
+                <span>More</span>
+                <ChevronDown
+                  className={`w-3.5 h-3.5 transition-transform duration-150 ${
+                    moreMenuOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              <AnimatePresence>
+                {moreMenuOpen && (
+                  <motion.div
+                    initial={{ opacity: 0, y: 8, scale: 0.96 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: 6, scale: 0.96 }}
+                    transition={{ duration: 0.16 }}
+                    className={`absolute left-0 top-full mt-2 w-52 rounded-2xl border shadow-2xl p-1.5 z-50 ${
+                      isLight
+                        ? 'bg-white border-slate-200 text-slate-900'
+                        : 'bg-[#0A192F] border-slate-700 text-slate-100'
+                    }`}
+                  >
+                    {secondaryNavLinks.map((link) => {
+                      const isSubActive =
+                        activeTab === link.key ||
+                        (link.key === 'events' &&
+                          (activeTab === 'schedule' || activeTab === 'events-board'));
+                      return (
+                        <button
+                          key={link.key}
+                          type="button"
+                          onClick={() => handleNavClick(link.key)}
+                          className={`w-full text-left px-3 py-2 rounded-xl text-xs font-medium transition-colors flex items-center justify-between ${
+                            isSubActive
+                              ? isLight
+                                ? 'bg-sky-50 text-[#0284C7] font-bold'
+                                : 'bg-[#00F2FE]/15 text-[#00F2FE] font-bold'
+                              : isLight
+                              ? 'text-slate-700 hover:bg-slate-100'
+                              : 'text-slate-200 hover:bg-slate-800/80'
+                          }`}
+                        >
+                          <span>{link.label}</span>
+                        </button>
+                      );
+                    })}
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
+          )}
         </nav>
 
-        {/* Zone 3: Post-Login Timezone Clock, Theme Switch, and Persistent Profile / Auth CTA */}
+        {/* Zone 3: Direct Portal Shortcut, Timezone Clock, Theme Switch, Notifications & Profile */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          {currentUser && (
+            <button
+              type="button"
+              onClick={handleOpenDashboard}
+              className={`hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all whitespace-nowrap shrink-0 border ${
+                activeTab === portalTabKey
+                  ? 'bg-gradient-to-r from-[#00F2FE] to-[#10B981] text-slate-950 border-transparent shadow-[0_0_14px_rgba(0,242,254,0.3)]'
+                  : isLight
+                  ? 'bg-sky-50 hover:bg-sky-100 text-[#0284C7] border-sky-200'
+                  : 'bg-[#00F2FE]/10 hover:bg-[#00F2FE]/20 text-[#00F2FE] border-[#00F2FE]/35'
+              }`}
+            >
+              <LayoutDashboard className="w-3.5 h-3.5" />
+              <span>{portalButtonLabel}</span>
+            </button>
+          )}
+
           {currentUser && (
             <div className="hidden 2xl:flex items-center shrink-0">
               <LiveTimezoneClock
@@ -695,52 +842,89 @@ export const Navbar: React.FC<NavbarProps> = ({
           }`}
         >
           {currentUser && (
-            <button
-              type="button"
-              onClick={handleOpenDashboard}
-              className={`w-full pb-3 border-b flex items-center justify-between text-left ${
-                isLight ? 'border-slate-200' : 'border-slate-800'
-              }`}
-            >
-              <div className="flex items-center gap-2">
-                <SymbolicAvatar
-                  gender={currentUser.gender}
-                  avatarUrl={currentUser.avatarUrl}
-                  name={`${currentUser.firstName} ${currentUser.lastName}`}
-                  size="sm"
-                />
-                <div className="text-xs">
-                  <div className={`font-bold ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                    {currentUser.firstName} {currentUser.lastName}
-                  </div>
-                  <div className="text-[10px] text-slate-400 font-mono truncate max-w-[180px]">
-                    {currentUser.email}
+            <div className={`pb-3 border-b space-y-2.5 ${isLight ? 'border-slate-200' : 'border-slate-800'}`}>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <SymbolicAvatar
+                    gender={currentUser.gender}
+                    avatarUrl={currentUser.avatarUrl}
+                    name={`${currentUser.firstName} ${currentUser.lastName}`}
+                    size="sm"
+                  />
+                  <div className="text-xs min-w-0">
+                    <div className={`font-bold truncate ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                      {currentUser.firstName} {currentUser.lastName}
+                    </div>
+                    <div className="text-[10px] text-slate-400 font-mono truncate max-w-[170px]">
+                      {currentUser.email}
+                    </div>
                   </div>
                 </div>
+                <LiveTimezoneClock compact />
               </div>
-              <LiveTimezoneClock compact />
-            </button>
+
+              <button
+                type="button"
+                onClick={handleOpenDashboard}
+                className="w-full py-2 px-3 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] flex items-center justify-center gap-1.5"
+              >
+                <LayoutDashboard className="w-3.5 h-3.5" />
+                <span>Open {portalButtonLabel}</span>
+              </button>
+            </div>
           )}
 
-          <div className="grid grid-cols-2 gap-2 text-xs">
-            {navLinks.map((link) => (
-              <button
-                key={link.key}
-                type="button"
-                onClick={() => handleNavClick(link.key)}
-                className={`p-2.5 rounded-xl text-left transition-colors font-medium ${
-                  activeTab === link.key ||
-                  (link.key === 'blogs' && activeTab === 'blog-detail') ||
-                  (link.key === 'courses' && activeTab === 'course-detail')
-                    ? 'bg-[#00F2FE]/20 text-[#0284C7] dark:text-[#00F2FE] font-bold border border-[#00F2FE]/40'
-                    : isLight
-                    ? 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                    : 'bg-slate-900/60 text-slate-300 hover:bg-slate-800'
-                }`}
-              >
-                {link.label}
-              </button>
-            ))}
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              {primaryNavLinks.map((link) => (
+                <button
+                  key={link.key}
+                  type="button"
+                  onClick={() => handleNavClick(link.key)}
+                  className={`p-2.5 rounded-xl text-left transition-colors font-medium ${
+                    activeTab === link.key ||
+                    (link.key === 'blogs' && activeTab === 'blog-detail') ||
+                    (link.key === 'courses' &&
+                      (activeTab === 'course-detail' || activeTab === 'course-registration')) ||
+                    (link.key === 'faculty' && activeTab === 'faculty-profile')
+                      ? 'bg-[#00F2FE]/20 text-[#0284C7] dark:text-[#00F2FE] font-bold border border-[#00F2FE]/40'
+                      : isLight
+                      ? 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      : 'bg-slate-900/60 text-slate-300 hover:bg-slate-800'
+                  }`}
+                >
+                  {link.label}
+                </button>
+              ))}
+            </div>
+
+            {secondaryNavLinks.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 px-1">
+                  Academy Services
+                </div>
+                <div className="grid grid-cols-2 gap-2 text-xs">
+                  {secondaryNavLinks.map((link) => (
+                    <button
+                      key={link.key}
+                      type="button"
+                      onClick={() => handleNavClick(link.key)}
+                      className={`p-2.5 rounded-xl text-left transition-colors font-medium ${
+                        activeTab === link.key ||
+                        (link.key === 'events' &&
+                          (activeTab === 'schedule' || activeTab === 'events-board'))
+                          ? 'bg-[#00F2FE]/20 text-[#0284C7] dark:text-[#00F2FE] font-bold border border-[#00F2FE]/40'
+                          : isLight
+                          ? 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                          : 'bg-slate-900/60 text-slate-300 hover:bg-slate-800'
+                      }`}
+                    >
+                      {link.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           {currentUser ? (

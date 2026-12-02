@@ -22,7 +22,7 @@ import type {
   StudentSubmission,
   User,
 } from '../types';
-import { getAuthHeaders } from '../services/firebaseService';
+import { getAuthHeaders, parseApiJsonResponse } from '../services/firebaseService';
 import { formatToLocalTime } from '../utils/timezone';
 import { resolveAssessmentTitle } from '../utils/moduleQuizHelper';
 
@@ -131,8 +131,8 @@ export const TeacherEngagementDashboard: React.FC<TeacherEngagementDashboardProp
               credentials: 'include',
             });
             if (!res.ok) return [c.id, [] as AttendanceRecord[]] as const;
-            const rows = await res.json();
-            return [c.id, Array.isArray(rows) ? (rows as AttendanceRecord[]) : []] as const;
+            const parsed = await parseApiJsonResponse<AttendanceRecord[]>(res);
+            return [c.id, Array.isArray(parsed.data) ? parsed.data : []] as const;
           } catch {
             return [c.id, [] as AttendanceRecord[]] as const;
           }

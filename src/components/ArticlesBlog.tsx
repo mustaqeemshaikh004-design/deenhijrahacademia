@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   BookOpen,
   Clock,
@@ -423,25 +423,11 @@ export const ArticlesBlog: React.FC<ArticlesBlogProps> = ({
   const isAdmin = currentUser?.role === 'admin';
   const isLight = theme === 'light';
 
-  if (fallbackArticle) {
-    return (
-      <BlogArticlePage
-        article={fallbackArticle}
-        allArticles={articles}
-        onBackToBlogs={() => setFallbackArticle(null)}
-        onSelectArticle={(art) => setFallbackArticle(art)}
-        theme={theme}
-      />
-    );
-  }
-
-  const handleOpenArticle = (art: BlogPost) => {
-    if (onSelectArticle) {
-      onSelectArticle(art);
-    } else {
-      setFallbackArticle(art);
+  useEffect(() => {
+    if (showAddModal) {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     }
-  };
+  }, [showAddModal]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -460,6 +446,176 @@ export const ArticlesBlog: React.FC<ArticlesBlogProps> = ({
     setTitle('');
     setExcerpt('');
     setContent('');
+  };
+
+  if (showAddModal) {
+    return (
+      <section className="py-8 px-4 sm:px-6 lg:px-8 max-w-4xl mx-auto space-y-6">
+        <div className="flex items-center justify-between gap-4">
+          <button
+            type="button"
+            onClick={() => setShowAddModal(false)}
+            className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold border transition-colors whitespace-nowrap ${
+              isLight
+                ? 'bg-white border-slate-200 text-slate-700 hover:border-[#0284C7]'
+                : 'bg-slate-900 border-slate-800 text-slate-200 hover:border-[#00F2FE]'
+            }`}
+          >
+            <ArrowLeft className="w-4 h-4" />
+            <span>Back to Articles</span>
+          </button>
+          <span
+            className={`text-xs font-mono uppercase tracking-wider ${
+              isLight ? 'text-[#0284C7]' : 'text-[#00F2FE]'
+            }`}
+          >
+            Editorial Desk
+          </span>
+        </div>
+
+        <div
+          className={`rounded-3xl border p-6 sm:p-8 space-y-5 shadow-lg ${
+            isLight
+              ? 'bg-white border-slate-200 text-slate-900'
+              : 'bg-[#0A192F] border-slate-700 text-slate-100'
+          }`}
+        >
+          <div>
+            <h1 className="text-2xl font-extrabold tracking-tight">Publish Scholastic Article</h1>
+            <p className={`text-xs sm:text-sm mt-1 ${isLight ? 'text-slate-600' : 'text-slate-300'}`}>
+              Compose and publish a new institutional essay or announcement for academy students and visitors.
+            </p>
+          </div>
+
+          <form onSubmit={handleCreate} className="space-y-4">
+            <div>
+              <label className={`block text-xs font-medium mb-1 ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
+                Title
+              </label>
+              <input
+                type="text"
+                required
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                placeholder="e.g. Etiquette of Seeking Sacred Knowledge"
+                className={`w-full px-3.5 py-2.5 rounded-xl border text-xs sm:text-sm ${
+                  isLight
+                    ? 'bg-slate-50 border-slate-300 text-slate-900'
+                    : 'bg-slate-950 border-slate-700 text-white'
+                }`}
+              />
+            </div>
+
+            <div>
+              <label className={`block text-xs font-medium mb-1 ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
+                Excerpt
+              </label>
+              <input
+                type="text"
+                required
+                value={excerpt}
+                onChange={(e) => setExcerpt(e.target.value)}
+                placeholder="Brief one-line summary for article cards..."
+                className={`w-full px-3.5 py-2.5 rounded-xl border text-xs sm:text-sm ${
+                  isLight
+                    ? 'bg-slate-50 border-slate-300 text-slate-900'
+                    : 'bg-slate-950 border-slate-700 text-white'
+                }`}
+              />
+            </div>
+
+            <div>
+              <label className={`block text-xs font-medium mb-1 ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
+                Article Body
+              </label>
+              <textarea
+                rows={9}
+                required
+                value={content}
+                onChange={(e) => setContent(e.target.value)}
+                placeholder="Write the full scholastic discourse here..."
+                className={`w-full px-3.5 py-2.5 rounded-xl border text-xs sm:text-sm leading-relaxed ${
+                  isLight
+                    ? 'bg-slate-50 border-slate-300 text-slate-900'
+                    : 'bg-slate-950 border-slate-700 text-white'
+                }`}
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className={`block text-xs font-medium mb-1 ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
+                  Read Time
+                </label>
+                <input
+                  type="text"
+                  value={readTime}
+                  onChange={(e) => setReadTime(e.target.value)}
+                  className={`w-full px-3.5 py-2.5 rounded-xl border text-xs sm:text-sm ${
+                    isLight
+                      ? 'bg-slate-50 border-slate-300 text-slate-900'
+                      : 'bg-slate-950 border-slate-700 text-white'
+                  }`}
+                />
+              </div>
+              <div>
+                <label className={`block text-xs font-medium mb-1 ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
+                  Banner Image URL
+                </label>
+                <input
+                  type="text"
+                  value={bannerUrl}
+                  onChange={(e) => setBannerUrl(e.target.value)}
+                  className={`w-full px-3.5 py-2.5 rounded-xl border text-xs sm:text-sm font-mono ${
+                    isLight
+                      ? 'bg-slate-50 border-slate-300 text-slate-900'
+                      : 'bg-slate-950 border-slate-700 text-white'
+                  }`}
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setShowAddModal(false)}
+                className={`px-4 py-2.5 rounded-xl text-xs font-medium whitespace-nowrap ${
+                  isLight ? 'text-slate-600 hover:text-slate-900' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="px-6 py-2.5 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all whitespace-nowrap"
+              >
+                Publish Article
+              </button>
+            </div>
+          </form>
+        </div>
+      </section>
+    );
+  }
+
+  if (fallbackArticle) {
+    return (
+      <BlogArticlePage
+        article={fallbackArticle}
+        allArticles={articles}
+        onBackToBlogs={() => setFallbackArticle(null)}
+        onSelectArticle={(art) => setFallbackArticle(art)}
+        theme={theme}
+      />
+    );
+  }
+
+  const handleOpenArticle = (art: BlogPost) => {
+    if (onSelectArticle) {
+      onSelectArticle(art);
+    } else {
+      setFallbackArticle(art);
+    }
   };
 
   return (
@@ -589,125 +745,6 @@ export const ArticlesBlog: React.FC<ArticlesBlogProps> = ({
           </article>
         ))}
       </div>
-
-      {/* Add Article Modal (Admin Only) */}
-      {showAddModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-md">
-          <div
-            className={`relative w-full max-w-xl rounded-3xl border p-6 sm:p-8 space-y-4 max-h-[90vh] overflow-y-auto ${
-              isLight
-                ? 'bg-white border-slate-200 text-slate-900'
-                : 'bg-[#0A192F] border-slate-700 text-slate-100'
-            }`}
-          >
-            <h3 className="text-lg font-bold">Publish Scholastic Article</h3>
-
-            <form onSubmit={handleCreate} className="space-y-4">
-              <div>
-                <label className={`block text-xs font-medium mb-1 ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
-                  Title
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  className={`w-full px-3 py-2 rounded-xl border text-xs ${
-                    isLight
-                      ? 'bg-slate-50 border-slate-300 text-slate-900'
-                      : 'bg-slate-950 border-slate-700 text-white'
-                  }`}
-                />
-              </div>
-
-              <div>
-                <label className={`block text-xs font-medium mb-1 ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
-                  Excerpt
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={excerpt}
-                  onChange={(e) => setExcerpt(e.target.value)}
-                  className={`w-full px-3 py-2 rounded-xl border text-xs ${
-                    isLight
-                      ? 'bg-slate-50 border-slate-300 text-slate-900'
-                      : 'bg-slate-950 border-slate-700 text-white'
-                  }`}
-                />
-              </div>
-
-              <div>
-                <label className={`block text-xs font-medium mb-1 ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
-                  Article Body
-                </label>
-                <textarea
-                  rows={5}
-                  required
-                  value={content}
-                  onChange={(e) => setContent(e.target.value)}
-                  className={`w-full px-3 py-2 rounded-xl border text-xs ${
-                    isLight
-                      ? 'bg-slate-50 border-slate-300 text-slate-900'
-                      : 'bg-slate-950 border-slate-700 text-white'
-                  }`}
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className={`block text-xs font-medium mb-1 ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
-                    Read Time
-                  </label>
-                  <input
-                    type="text"
-                    value={readTime}
-                    onChange={(e) => setReadTime(e.target.value)}
-                    className={`w-full px-3 py-2 rounded-xl border text-xs ${
-                      isLight
-                        ? 'bg-slate-50 border-slate-300 text-slate-900'
-                        : 'bg-slate-950 border-slate-700 text-white'
-                    }`}
-                  />
-                </div>
-                <div>
-                  <label className={`block text-xs font-medium mb-1 ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
-                    Banner Image URL
-                  </label>
-                  <input
-                    type="text"
-                    value={bannerUrl}
-                    onChange={(e) => setBannerUrl(e.target.value)}
-                    className={`w-full px-3 py-2 rounded-xl border text-xs ${
-                      isLight
-                        ? 'bg-slate-50 border-slate-300 text-slate-900'
-                        : 'bg-slate-950 border-slate-700 text-white'
-                    }`}
-                  />
-                </div>
-              </div>
-
-              <div className="flex items-center justify-end gap-3 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setShowAddModal(false)}
-                  className={`px-4 py-2 text-xs ${
-                    isLight ? 'text-slate-600 hover:text-slate-900' : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="px-5 py-2 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981]"
-                >
-                  Publish Article
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

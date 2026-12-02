@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { CheckCircle2, Compass, Send, Clock, ShieldCheck } from 'lucide-react';
 import type { User } from '../types';
 import { getUserTimezoneShort } from '../utils/timezone';
+import { readApiResponseJson } from '../services/firebaseService';
 
 interface CounselingSectionProps {
   currentUser: User | null;
@@ -36,8 +37,7 @@ export const CounselingSection: React.FC<CounselingSectionProps> = ({ currentUse
           notes,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to schedule counseling request.');
+      await readApiResponseJson(res, 'Failed to schedule counseling request.');
       setSubmitted(true);
       setNotes('');
     } catch (err: unknown) {

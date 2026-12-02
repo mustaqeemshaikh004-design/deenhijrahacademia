@@ -1,5 +1,5 @@
 import React, { useId } from 'react';
-import { motion, useReducedMotion } from 'motion/react';
+import { motion } from 'motion/react';
 
 export type BrandLogoMotionMode = 'static' | 'reveal' | 'orbit';
 
@@ -35,7 +35,6 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
   alt = 'Deen Hijrah Academia Emblem',
 }) => {
   const rawId = useId().replace(/:/g, '');
-  const prefersReducedMotion = useReducedMotion();
   const sizeClass = SIZE_CLASSES[size];
 
   const resolvedMode: BrandLogoMotionMode =

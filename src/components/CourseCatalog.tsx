@@ -19,7 +19,7 @@ interface CourseCatalogProps {
   courses: Course[];
   onSelectCourse: (course: Course) => void;
   onOpenCreateCourse: () => void;
-  onSeedSampleCourse: () => void;
+  onSeedSampleCourse?: () => void;
   isAdmin: boolean;
   customLogoUrl?: string;
   onNavigateAuth?: (mode: 'signin' | 'signup') => void;
@@ -31,7 +31,6 @@ export const CourseCatalog: React.FC<CourseCatalogProps> = ({
   courses,
   onSelectCourse,
   onOpenCreateCourse,
-  onSeedSampleCourse,
   isAdmin,
   customLogoUrl,
   onNavigateAuth,
@@ -83,14 +82,6 @@ export const CourseCatalog: React.FC<CourseCatalogProps> = ({
         {/* Admin Actions */}
         {isAdmin && (
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={onSeedSampleCourse}
-              className="px-3.5 py-2 rounded-xl text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900/80 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700/80 transition-colors flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <Sparkles className="w-3.5 h-3.5 text-[#00F2FE]" />
-              <span>Quick Seed Sample</span>
-            </button>
             <button
               type="button"
               onClick={onOpenCreateCourse}
@@ -590,15 +581,6 @@ export const CourseCatalog: React.FC<CourseCatalogProps> = ({
               >
                 <Plus className="w-4 h-4" />
                 Create First Course
-              </button>
-
-              <button
-                type="button"
-                onClick={onSeedSampleCourse}
-                className="px-5 py-2.5 rounded-xl text-xs font-medium text-slate-800 dark:text-slate-200 bg-slate-100 dark:bg-slate-900/90 hover:bg-slate-200 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700/80 transition-colors flex items-center gap-2"
-              >
-                <Sparkles className="w-4 h-4 text-[#10B981]" />
-                Quick Populate Sample Course
               </button>
             </div>
           ) : (

@@ -22,7 +22,12 @@ import {
   QuizQuestion,
   StudentSubmission,
 } from '../types';
-import { getAuthHeaders, uploadPdfDocumentSmart } from '../services/firebaseService';
+import {
+  getAuthHeaders,
+  parseApiJsonResponse,
+  readApiResponseJson,
+  uploadPdfDocumentSmart,
+} from '../services/firebaseService';
 import { resolveAssessmentTitle } from '../utils/moduleQuizHelper';
 
 interface AssessmentsStudioProps {
@@ -111,9 +116,9 @@ export const AssessmentsStudio: React.FC<AssessmentsStudioProps> = ({
       const headers = await getAuthHeaders();
       const resp = await fetch('/api/submissions', { headers });
       if (resp.ok) {
-        const data = await resp.json();
-        if (Array.isArray(data)) {
-          setSubmissions(data);
+        const parsed = await parseApiJsonResponse<StudentSubmission[]>(resp);
+        if (Array.isArray(parsed.data)) {
+          setSubmissions(parsed.data);
         }
       }
     } catch {
@@ -237,10 +242,7 @@ export const AssessmentsStudio: React.FC<AssessmentsStudioProps> = ({
         headers,
         body: JSON.stringify(payload),
       });
-      const created: AcademicAssessment = await resp.json();
-      if (!resp.ok) {
-        throw new Error((created as any)?.error || 'Failed to assign assessment.');
-      }
+      const created: AcademicAssessment = await readApiResponseJson(resp);
 
       onCoursesUpdated(
         courses.map((c) =>
@@ -313,8 +315,9 @@ export const AssessmentsStudio: React.FC<AssessmentsStudioProps> = ({
         headers,
         body: JSON.stringify({ grade: numericGrade, feedback: feedbackText }),
       });
-      const updated = await resp.json();
-      if (resp.ok) {
+      const parsed = await parseApiJsonResponse<StudentSubmission>(resp);
+      if (resp.ok && parsed.data) {
+        const updated = parsed.data;
         setSubmissions((prev) => prev.map((s) => (s.id === sub.id ? updated : s)));
       }
     } finally {

@@ -4,8 +4,10 @@ import type { CompletedVideoArchive } from '../types';
 import { auth, googleProvider, signInWithPopup } from '../firebase';
 import {
   CHANCELLOR_EMAIL,
+  appendAuthQueryToStreamUrl,
   formatFirebaseAuthError,
   parseFirestoreError,
+  resolveStorageObjectStreamUrl,
   syncUserProfileToFirestore,
   verifyAndResolveMp4Stream,
 } from '../services/firebaseService';
@@ -17,6 +19,7 @@ interface ProtectedVideoPlayerProps {
   isEnrolled: boolean;
   viewerEmail?: string;
   customLogoUrl?: string;
+  fallbackThumbnail?: string;
   onEnroll: () => void;
   onDelete?: () => void;
   canManage?: boolean;
@@ -30,6 +33,7 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
   isEnrolled,
   viewerEmail,
   customLogoUrl,
+  fallbackThumbnail,
   onEnroll,
   onDelete,
   canManage = false,
@@ -42,6 +46,7 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
   const [isVerifying, setIsVerifying] = useState(false);
   const [resolvedUrl, setResolvedUrl] = useState<string | null>(null);
   const [resolvedTeaserUrl, setResolvedTeaserUrl] = useState<string | null>(null);
+  const [resolvedPdfUrl, setResolvedPdfUrl] = useState<string | null>(null);
   const [needsGoogleAuth, setNeedsGoogleAuth] = useState(false);
   const [streamError, setStreamError] = useState<string | null>(null);
   const objectUrlRef = useRef<string | null>(null);
@@ -75,14 +80,41 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
     };
   }, []);
 
-  const resolveTeaserSource = (): string | null => {
-    if (recording.teaserUrl) return recording.teaserUrl;
+  const resolveTeaserSourceAsync = async (): Promise<string | null> => {
+    if (recording.teaserUrl) {
+      return await appendAuthQueryToStreamUrl(recording.teaserUrl);
+    }
     if (recording.teaserStoragePath) {
-      // Firebase Storage public teaser download pattern
-      return `https://firebasestorage.googleapis.com/v0/b/stalwart-meridian-vsmzh.firebasestorage.app/o/${encodeURIComponent(recording.teaserStoragePath)}?alt=media`;
+      try {
+        const res = await resolveStorageObjectStreamUrl(recording.teaserStoragePath);
+        if (teaserObjectUrlRef.current) {
+          URL.revokeObjectURL(teaserObjectUrlRef.current);
+          teaserObjectUrlRef.current = null;
+        }
+        if (res.isObjectUrl) {
+          teaserObjectUrlRef.current = res.streamUrl;
+        }
+        return res.streamUrl;
+      } catch {
+        return null;
+      }
     }
     return null;
   };
+
+  useEffect(() => {
+    let active = true;
+    if (recording.supplementaryPdfUrl) {
+      void appendAuthQueryToStreamUrl(recording.supplementaryPdfUrl).then((authed) => {
+        if (active) setResolvedPdfUrl(authed);
+      });
+    } else {
+      setResolvedPdfUrl(null);
+    }
+    return () => {
+      active = false;
+    };
+  }, [recording.supplementaryPdfUrl]);
 
   const startProtectedStream = async () => {
     if (!isAccessible || isVerifying) return;
@@ -126,20 +158,28 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
     }
   };
 
-  const handlePlayTeaser = (e?: React.MouseEvent) => {
+  const handlePlayTeaser = async (e?: React.MouseEvent) => {
     e?.stopPropagation();
     if (!isAccessible) {
       onEnroll();
       return;
     }
-    const tUrl = resolveTeaserSource();
-    if (tUrl) {
-      setResolvedTeaserUrl(tUrl);
-      setActiveMediaKind('teaser');
-      setIsPlaying(true);
-      setStreamError(null);
-    } else {
-      void startProtectedStream();
+    setIsVerifying(true);
+    setStreamError(null);
+    try {
+      const tUrl = await resolveTeaserSourceAsync();
+      if (tUrl) {
+        setResolvedTeaserUrl(tUrl);
+        setActiveMediaKind('teaser');
+        setIsPlaying(true);
+        setStreamError(null);
+      } else {
+        setIsVerifying(false);
+        await startProtectedStream();
+        return;
+      }
+    } finally {
+      setIsVerifying(false);
     }
   };
 
@@ -202,7 +242,7 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
     }
   };
 
-  const activeVideoUrl = activeMediaKind === 'teaser' ? (resolvedTeaserUrl || resolveTeaserSource()) : resolvedUrl;
+  const activeVideoUrl = activeMediaKind === 'teaser' ? resolvedTeaserUrl : resolvedUrl;
 
   return (
     <div
@@ -237,7 +277,11 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
                   void startProtectedStream();
                 } else {
                   setIsPlaying(false);
-                  setStreamError('Unable to stream MP4 video source. Retry or upload a valid .mp4 archive.');
+                  setStreamError(
+                    recording.mimeType === 'video/webm'
+                      ? 'Unable to stream WebM video source. Retry or check recording approval.'
+                      : 'Unable to stream MP4 video source. Retry or upload a valid .mp4 archive.'
+                  );
                 }
               }}
               className="w-full h-full object-contain"
@@ -292,7 +336,7 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
                 return;
               }
               if (hasTeaser) {
-                handlePlayTeaser();
+                void handlePlayTeaser();
               } else if (!needsGoogleAuth) {
                 void startProtectedStream();
               }
@@ -300,7 +344,7 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
           >
             {/* Background Thumbnail Image */}
             <img
-              src={resolveMediaSrc(recording.thumbnailUrl, 'course')}
+              src={resolveMediaSrc(recording.thumbnailUrl || fallbackThumbnail, 'course')}
               alt={recording.title}
               referrerPolicy="no-referrer"
               draggable={false}
@@ -433,7 +477,7 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
               <Clock className="w-3 h-3 text-[#00F2FE]" />
               {recording.duration}
             </span>
-            <span>MP4 Stream</span>
+            <span>{recording.mimeType === 'video/webm' ? 'WebM Stream' : 'MP4 Stream'}</span>
           </div>
 
           <h4 className="text-sm font-bold text-slate-900 dark:text-white line-clamp-2 leading-snug">
@@ -446,8 +490,8 @@ export const ProtectedVideoPlayer: React.FC<ProtectedVideoPlayerProps> = ({
           <div>
             {(isEnrolled || hasStaffPrivileges || recording.isOrientation) && recording.supplementaryPdfUrl ? (
               <a
-                href={`${recording.supplementaryPdfUrl}${
-                  recording.supplementaryPdfUrl.includes('?') ? '&' : '?'
+                href={`${resolvedPdfUrl || recording.supplementaryPdfUrl}${
+                  (resolvedPdfUrl || recording.supplementaryPdfUrl).includes('?') ? '&' : '?'
                 }download=1`}
                 download={recording.supplementaryPdfName || 'supplementary-materials.pdf'}
                 target="_blank"

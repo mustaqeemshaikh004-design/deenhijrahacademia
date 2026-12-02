@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { motion } from 'motion/react';
 import {
-  X,
   CheckCircle2,
   BookOpen,
   Award,
@@ -146,37 +145,31 @@ export const FacultyProfileModal: React.FC<FacultyProfileModalProps> = ({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-md p-3 sm:p-6 overflow-y-auto"
-      role="dialog"
-      aria-modal="true"
+    <section
+      className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-10 space-y-6"
       aria-labelledby="faculty-profile-modal-title"
-      onClick={onClose}
     >
-      <motion.div
-        initial={{ opacity: 0, scale: 0.96, y: 14 }}
-        animate={{ opacity: 1, scale: 1, y: 0 }}
-        exit={{ opacity: 0, scale: 0.96, y: 14 }}
-        transition={{ duration: 0.22 }}
-        onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-4xl max-h-[90vh] overflow-y-auto rounded-3xl bg-white dark:bg-[#0A192F] border border-slate-200 dark:border-slate-800 shadow-2xl"
-      >
-        {/* Top Banner & Close */}
-        <div className="sticky top-0 z-20 flex items-center justify-between gap-4 px-6 py-4 bg-white/95 dark:bg-[#0A192F]/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
-          <div className="flex items-center gap-2 text-xs font-mono text-[#0284C7] dark:text-[#00F2FE] uppercase tracking-wider font-semibold">
-            <GraduationCap className="w-4 h-4" />
-            <span>Scholastic Faculty Profile</span>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close faculty profile"
-            className="p-2 rounded-xl text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white transition-colors"
-          >
-            <X className="w-5 h-5" />
-          </button>
+      <div className="flex items-center justify-between gap-4">
+        <button
+          type="button"
+          onClick={onClose}
+          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-[#0284C7] dark:hover:border-[#00F2FE] transition-colors"
+        >
+          <span aria-hidden="true">&larr;</span>
+          <span>Back to Faculty Directory</span>
+        </button>
+        <div className="flex items-center gap-2 text-xs font-mono text-[#0284C7] dark:text-[#00F2FE] uppercase tracking-wider font-semibold">
+          <GraduationCap className="w-4 h-4" />
+          <span>Scholastic Faculty Profile</span>
         </div>
+      </div>
 
+      <motion.div
+        initial={{ opacity: 0, y: 14 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.25 }}
+        className="w-full rounded-3xl bg-white dark:bg-[#0A192F] border border-slate-200 dark:border-slate-800 shadow-lg overflow-hidden"
+      >
         <div className="p-6 sm:p-8 space-y-8">
           {/* Header Bio Card */}
           <div className="rounded-2xl bg-slate-50 dark:bg-slate-900/75 border border-slate-200 dark:border-slate-800 p-6 flex flex-col sm:flex-row gap-6 items-start">
@@ -191,24 +184,27 @@ export const FacultyProfileModal: React.FC<FacultyProfileModalProps> = ({
 
             <div className="flex-1 min-w-0 space-y-3">
               <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
-                <span className="px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30 font-semibold">
+                <span className="font-semibold text-amber-700 dark:text-amber-300">
                   {faculty.title}
                 </span>
                 {faculty.isVerifiedDirector && (
-                  <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-semibold">
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>Verified Academy Leadership</span>
-                  </span>
+                  <>
+                    <span aria-hidden="true" className="text-slate-400">·</span>
+                    <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-semibold">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Verified Academy Leadership</span>
+                    </span>
+                  </>
                 )}
               </div>
 
               <div>
-                <h2
+                <h1
                   id="faculty-profile-modal-title"
                   className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white tracking-tight"
                 >
                   {faculty.fullName}
-                </h2>
+                </h1>
                 <p className="text-sm font-semibold text-[#0284C7] dark:text-[#00F2FE] mt-0.5">
                   {faculty.roleLabel}
                 </p>
@@ -514,7 +510,7 @@ export const FacultyProfileModal: React.FC<FacultyProfileModalProps> = ({
                                 {rev.authorName}
                               </span>
                               {rev.isVerifiedStudent && (
-                                <span className="inline-flex items-center gap-1 text-[10px] font-mono font-semibold text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 rounded-full">
+                                <span className="inline-flex items-center gap-1 text-[10px] font-mono font-semibold text-emerald-600 dark:text-emerald-400">
                                   <CheckCircle2 className="w-3 h-3" />
                                   Verified Student
                                 </span>
@@ -561,6 +557,6 @@ export const FacultyProfileModal: React.FC<FacultyProfileModalProps> = ({
           </div>
         </div>
       </motion.div>
-    </div>
+    </section>
   );
 };

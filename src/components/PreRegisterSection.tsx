@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { CheckCircle2, Sparkles, Send, BookOpen } from 'lucide-react';
 import type { Course, User } from '../types';
+import { readApiResponseJson } from '../services/firebaseService';
 
 interface PreRegisterSectionProps {
   courses: Course[];
@@ -45,8 +46,7 @@ export const PreRegisterSection: React.FC<PreRegisterSectionProps> = ({
           notes,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to submit pre-registration.');
+      await readApiResponseJson(res, 'Failed to submit pre-registration.');
       setSubmitted(true);
       setNotes('');
     } catch (err: unknown) {

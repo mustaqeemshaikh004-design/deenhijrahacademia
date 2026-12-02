@@ -1,7 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import {
   BookOpen,
-  Calendar,
   CheckCircle2,
   Clock,
   Video,
@@ -19,7 +18,6 @@ import {
   ExternalLink,
   MessageSquareText,
   SlidersHorizontal,
-  X,
   Sun,
   Moon,
   ArrowRight,
@@ -39,14 +37,17 @@ import { CourseRecordingsWorkspace } from './CourseRecordingsWorkspace';
 import { AssignmentSubmissionBox } from './AssignmentSubmissionBox';
 import { AssignmentDeadlineCountdown } from './AssignmentDeadlineCountdown';
 import { ModuleQuizRunner } from './ModuleQuizRunner';
+import { CourseCertificateCard } from './CourseCertificateCard';
 import {
   findQuizForModule,
+  getCourseModuleProgress,
   loadCompletedModuleIds,
   saveCompletedModuleIds,
   resolveAssessmentTitle,
   MODULE_COMPLETION_EVENT,
 } from '../utils/moduleQuizHelper';
 import {
+  formatScheduleWithUSReference,
   formatToLocalTime,
   getUserTimezoneShort,
   TIMEZONE_CHANGED_EVENT,
@@ -59,7 +60,20 @@ import {
 import {
   uploadAssetSmart,
   getAuthHeaders,
+  parseApiJsonResponse,
+  readApiResponseJson,
 } from '../services/firebaseService';
+
+function getSafeHttpUrl(rawUrl?: string | null): string {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? trimmed : '';
+  } catch {
+    return '';
+  }
+}
 
 interface StudentPortalProps {
   currentUser: User | null;
@@ -120,6 +134,9 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
   // Interactive Quiz & Module Assessment runner state
   const [activeQuiz, setActiveQuiz] = useState<AcademicAssessment | null>(null);
   const [completedModuleIds, setCompletedModuleIds] = useState<string[]>([]);
+  const [moduleCompletionsByCourse, setModuleCompletionsByCourse] = useState<
+    Record<string, string[]>
+  >({});
 
   // Homework / assignment submission state (file upload + external link + notes)
   const [submittingAssessment, setSubmittingAssessment] = useState<
@@ -260,8 +277,8 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
           credentials: 'include',
         });
         if (res.ok && active) {
-          const data: StudentSubmission[] = await res.json();
-          setMySubmissions(Array.isArray(data) ? data : []);
+          const parsed = await parseApiJsonResponse<StudentSubmission[]>(res);
+          setMySubmissions(Array.isArray(parsed.data) ? parsed.data : []);
         }
       } catch {
         // Ignore transient network errors
@@ -291,8 +308,8 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
           { headers }
         );
         if (res.ok && active) {
-          const logs: AttendanceRecord[] = await res.json();
-          setAttendanceLogs(Array.isArray(logs) ? logs : []);
+          const parsed = await parseApiJsonResponse<AttendanceRecord[]>(res);
+          setAttendanceLogs(Array.isArray(parsed.data) ? parsed.data : []);
         }
       } catch {
         // Ignore transient network errors fetching attendance
@@ -305,25 +322,60 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
     };
   }, [activeStudent?.id, viewerProgress, courses]);
 
-  // Sync completed modules for selected course
+  // Sync completed modules across all courses and selected workspace in real time
   useEffect(() => {
-    if (!activeStudent?.id || !selectedCourseId) {
+    if (!activeStudent?.id) {
       setCompletedModuleIds([]);
+      setModuleCompletionsByCourse({});
       return;
     }
-    setCompletedModuleIds(loadCompletedModuleIds(activeStudent.id, selectedCourseId));
+
+    const initialMap: Record<string, string[]> = {};
+    for (const c of courses) {
+      initialMap[c.id] = loadCompletedModuleIds(activeStudent.id, c.id);
+    }
+    setModuleCompletionsByCourse(initialMap);
+    if (selectedCourseId) {
+      setCompletedModuleIds(initialMap[selectedCourseId] || []);
+    } else {
+      setCompletedModuleIds([]);
+    }
 
     const handleSyncCompletion = (ev: Event) => {
       const detail = (
         ev as CustomEvent<{ studentId: string; courseId: string; moduleIds: string[] }>
       ).detail;
-      if (detail?.studentId === activeStudent.id && detail?.courseId === selectedCourseId) {
+      if (!detail || detail.studentId !== activeStudent.id || !detail.courseId) return;
+      setModuleCompletionsByCourse((prev) => ({
+        ...prev,
+        [detail.courseId]: detail.moduleIds,
+      }));
+      if (detail.courseId === selectedCourseId) {
         setCompletedModuleIds(detail.moduleIds);
       }
     };
+
+    const handleStorageSync = (e: StorageEvent) => {
+      const prefix = `dha_completed_modules_${activeStudent.id}_`;
+      if (!e.key || !e.key.startsWith(prefix)) return;
+      const changedCourseId = e.key.slice(prefix.length);
+      const updated = loadCompletedModuleIds(activeStudent.id, changedCourseId);
+      setModuleCompletionsByCourse((prev) => ({
+        ...prev,
+        [changedCourseId]: updated,
+      }));
+      if (changedCourseId === selectedCourseId) {
+        setCompletedModuleIds(updated);
+      }
+    };
+
     window.addEventListener(MODULE_COMPLETION_EVENT, handleSyncCompletion);
-    return () => window.removeEventListener(MODULE_COMPLETION_EVENT, handleSyncCompletion);
-  }, [activeStudent?.id, selectedCourseId]);
+    window.addEventListener('storage', handleStorageSync);
+    return () => {
+      window.removeEventListener(MODULE_COMPLETION_EVENT, handleSyncCompletion);
+      window.removeEventListener('storage', handleStorageSync);
+    };
+  }, [activeStudent?.id, selectedCourseId, courses]);
 
   const handleProfilePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -348,10 +400,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
           email: activeStudent.email,
         }),
       });
-      if (!res.ok) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || 'Failed to save profile photo.');
-      }
+      await readApiResponseJson(res);
 
       if (onRefreshData) await onRefreshData();
       setAvatarUploadProgress(null);
@@ -418,11 +467,16 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
     dateStr?: string;
     dayOfWeek?: string;
     timeUtc: string;
+    sourceTimezone?: string;
+    sourceTime?: string;
+    durationMinutes?: number;
+    joinUrl?: string;
     isLiveNow?: boolean;
     meetingId: string;
   }> = [];
 
   const seenMeetingKeys = new Set<string>();
+  const seenNormalizedRoomIds = new Map<string, number>();
   const sourceCourses = enrolledCourses.length > 0 ? enrolledCourses : courses;
 
   sourceCourses.forEach((course) => {
@@ -430,6 +484,9 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
       const dedupeKey = `${course.id}:${sch.id}`;
       if (seenMeetingKeys.has(dedupeKey)) return;
       seenMeetingKeys.add(dedupeKey);
+      const normRoom = (sch.zoomMeetingId || '').replace(/\s+/g, '');
+      const idx = liveClassFeed.length;
+      if (normRoom) seenNormalizedRoomIds.set(normRoom, idx);
       liveClassFeed.push({
         key: dedupeKey,
         title: sch.title,
@@ -440,6 +497,10 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
         dateStr: sch.dateStr,
         dayOfWeek: sch.dayOfWeek,
         timeUtc: sch.timeUtc,
+        sourceTimezone: sch.sourceTimezone,
+        sourceTime: sch.sourceTime,
+        durationMinutes: sch.durationMinutes || 90,
+        joinUrl: sch.zoomJoinUrl,
         isLiveNow: sch.isLiveNow,
         meetingId: sch.zoomMeetingId,
       });
@@ -453,6 +514,22 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
       const dedupeKey = `ev:${ev.id}`;
       if (seenMeetingKeys.has(dedupeKey)) return;
       seenMeetingKeys.add(dedupeKey);
+      const normRoom = (ev.meetingId || '').replace(/\s+/g, '');
+      const existingIdx = normRoom ? seenNormalizedRoomIds.get(normRoom) : undefined;
+      if (existingIdx !== undefined) {
+        const currentItem = liveClassFeed[existingIdx];
+        liveClassFeed[existingIdx] = {
+          ...currentItem,
+          eventObj: ev,
+          dateStr: ev.dateStr || currentItem.dateStr,
+          sourceTimezone: ev.sourceTimezone || currentItem.sourceTimezone,
+          sourceTime: ev.sourceTime || currentItem.sourceTime,
+          durationMinutes: ev.durationMinutes || currentItem.durationMinutes,
+          joinUrl: ev.joinUrl || currentItem.joinUrl,
+          isLiveNow: Boolean(currentItem.isLiveNow || ev.isLiveNow),
+        };
+        return;
+      }
       liveClassFeed.push({
         key: dedupeKey,
         title: ev.title,
@@ -462,11 +539,110 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
         instructorName: ev.instructorName || linkedCourse?.instructorName || 'Mustaqeem Shaikh',
         dateStr: ev.dateStr,
         dayOfWeek: ev.dayOfWeek,
-        timeUtc: ev.timeUtc || ev.startUtc,
+        timeUtc: ev.startUtc || ev.timeUtc || '',
+        sourceTimezone: ev.sourceTimezone,
+        sourceTime: ev.sourceTime,
+        durationMinutes: ev.durationMinutes || 90,
+        joinUrl: ev.joinUrl,
         isLiveNow: ev.isLiveNow,
         meetingId: ev.meetingId || 'SANCTUARY',
       });
     });
+
+  const recordAttendanceSilently = async (courseId: string, scheduleId: string) => {
+    if (isViewerMode || !activeStudent?.id) return;
+    try {
+      const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
+      await fetch('/api/attendance/join', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          courseId,
+          scheduleId,
+          studentId: activeStudent.id,
+          studentName: `${activeStudent.firstName} ${activeStudent.lastName}`,
+          timezoneDetected: activeStudent.timezone || getUserTimezoneShort(),
+        }),
+      });
+      if (onRefreshData) {
+        void onRefreshData();
+      }
+    } catch {
+      // Non-fatal telemetry when launching external Zoom link
+    }
+  };
+
+  const getCourseMeetings = (course: Course) => {
+    const items: Array<{
+      key: string;
+      id: string;
+      kind: 'schedule' | 'event';
+      eventObj?: CalendarEvent;
+      title: string;
+      instructorName: string;
+      dateStr?: string;
+      dayOfWeek?: string;
+      timeUtc: string;
+      sourceTimezone?: string;
+      sourceTime?: string;
+      durationMinutes: number;
+      joinUrl?: string;
+      meetingId: string;
+      passcode?: string;
+      isLiveNow?: boolean;
+    }> = [];
+    const seenRooms = new Set<string>();
+
+    (course.schedules || []).forEach((sch) => {
+      const norm = (sch.zoomMeetingId || sch.zoomJoinUrl || sch.id).replace(/\s+/g, '');
+      seenRooms.add(norm);
+      items.push({
+        key: `sch-${sch.id}`,
+        id: sch.id,
+        kind: 'schedule',
+        title: sch.title,
+        instructorName: sch.instructorName || course.instructorName,
+        dateStr: sch.dateStr,
+        dayOfWeek: sch.dayOfWeek,
+        timeUtc: sch.timeUtc,
+        sourceTimezone: sch.sourceTimezone,
+        sourceTime: sch.sourceTime,
+        durationMinutes: sch.durationMinutes || 90,
+        joinUrl: sch.zoomJoinUrl,
+        meetingId: sch.zoomMeetingId,
+        passcode: sch.zoomPasscode,
+        isLiveNow: sch.isLiveNow,
+      });
+    });
+
+    events
+      .filter((ev) => !ev.isDerived && ev.courseId === course.id && Boolean(ev.joinUrl || ev.meetingId))
+      .forEach((ev) => {
+        const norm = (ev.meetingId || ev.joinUrl || ev.id).replace(/\s+/g, '');
+        if (seenRooms.has(norm)) return;
+        seenRooms.add(norm);
+        items.push({
+          key: `ev-${ev.id}`,
+          id: ev.id,
+          kind: 'event',
+          eventObj: ev,
+          title: ev.title,
+          instructorName: ev.instructorName || course.instructorName,
+          dateStr: ev.dateStr,
+          dayOfWeek: ev.dayOfWeek,
+          timeUtc: ev.startUtc || ev.timeUtc || '',
+          sourceTimezone: ev.sourceTimezone,
+          sourceTime: ev.sourceTime,
+          durationMinutes: ev.durationMinutes || 90,
+          joinUrl: ev.joinUrl,
+          meetingId: ev.meetingId || 'SANCTUARY',
+          passcode: ev.meetingPasscode,
+          isLiveNow: ev.isLiveNow,
+        });
+      });
+
+    return items;
+  };
 
   // Gather Active Unsubmitted Assignments across enrolled (or catalog) courses, soonest deadline first
   const activeAssignmentFeed = sourceCourses
@@ -487,7 +663,10 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
     .sort((a, b) => a.dueMs - b.dueMs);
 
   // Dynamic student metrics
-  const completedLecturesCount = currentCourse?.videoArchives?.length || 0;
+  const currentCourseVisibleArchives = (currentCourse?.videoArchives || []).filter(
+    (r) => isStaff || r.approvalStatus !== 'pending'
+  );
+  const completedLecturesCount = currentCourseVisibleArchives.length;
   const totalLecturesCount = Math.max(1, currentCourse?.totalLectures || 12);
   const courseAttendanceLogs = currentCourse
     ? attendanceLogs.filter((a) => a.courseId === currentCourse.id)
@@ -574,6 +753,12 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
     }
   };
 
+  useEffect(() => {
+    if (feedbackModalEntry) {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, [feedbackModalEntry]);
+
   if (profileHydrating) {
     return (
       <div
@@ -587,6 +772,219 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
           gender={activeStudent.gender}
           theme={portalTheme}
         />
+      </div>
+    );
+  }
+
+  if (feedbackModalEntry) {
+    const { submission } = feedbackModalEntry;
+    const numericScore = submission.grade ?? submission.quizScore;
+    const hasScore = typeof numericScore === 'number';
+    const percent =
+      hasScore && submission.maxPoints > 0
+        ? Math.round((numericScore / submission.maxPoints) * 100)
+        : null;
+    const submittedLocal = formatToLocalTime(submission.submittedAt);
+    const isExternalSubUrl = Boolean(
+      submission.fileUrl &&
+        /^https?:\/\//i.test(submission.fileUrl) &&
+        !submission.fileUrl.includes('/api/docs/')
+    );
+
+    return (
+      <div
+        data-portal-theme={portalTheme}
+        className="min-h-[calc(100vh-4rem)] bg-slate-50 dark:bg-[#071120] text-slate-900 dark:text-slate-100 transition-colors duration-200"
+      >
+        <section
+          className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-10 space-y-6"
+          aria-labelledby="instructor-feedback-modal-title"
+        >
+          <div className="flex items-center justify-between gap-4">
+            <button
+              type="button"
+              onClick={() => setFeedbackModalEntry(null)}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-[#0284C7] dark:hover:border-[#00F2FE] transition-colors whitespace-nowrap"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>Back to Student Portal</span>
+            </button>
+            <span className="text-xs font-mono uppercase tracking-wider text-[#0284C7] dark:text-[#00F2FE]">
+              Assessment Evaluation
+            </span>
+          </div>
+
+          <div className="w-full rounded-3xl bg-white dark:bg-[#0B1C34] border border-slate-200 dark:border-slate-700/80 shadow-lg overflow-hidden">
+            {/* Header */}
+            <div className="flex items-start justify-between gap-4 px-6 sm:px-8 py-6 border-b border-slate-200 dark:border-slate-800">
+              <div className="min-w-0">
+                <div className="text-xs font-mono text-[#0284C7] dark:text-[#00F2FE] flex flex-wrap items-center gap-2">
+                  {feedbackModalEntry.courseCode && <span>{feedbackModalEntry.courseCode}</span>}
+                  {feedbackModalEntry.courseCode && <span aria-hidden="true">·</span>}
+                  <span className="capitalize">{feedbackModalEntry.assessmentType}</span>
+                </div>
+                <h1
+                  id="instructor-feedback-modal-title"
+                  className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white mt-1 leading-snug"
+                >
+                  {feedbackModalEntry.assessmentTitle}
+                </h1>
+                {feedbackModalEntry.courseTitle && (
+                  <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
+                    {feedbackModalEntry.courseTitle}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="p-6 sm:p-8 space-y-6">
+              {/* Score & Status Bento Bar */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800">
+                  <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Grade &amp; Score
+                  </div>
+                  <div className="text-2xl font-bold font-mono text-[#0284C7] dark:text-[#00F2FE] mt-1 tabular-nums">
+                    {hasScore ? `${numericScore} / ${submission.maxPoints}` : 'Pending'}
+                  </div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                    {percent !== null
+                      ? `${percent}% Achieved`
+                      : `Out of ${submission.maxPoints} pts`}
+                  </div>
+                </div>
+
+                <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800">
+                  <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Evaluation Status
+                  </div>
+                  <div className="mt-1.5 flex items-center gap-1.5 text-sm font-bold text-slate-900 dark:text-white">
+                    {submission.status === 'graded' ? (
+                      <>
+                        <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                        <span>Graded</span>
+                      </>
+                    ) : (
+                      <>
+                        <Clock className="w-4 h-4 text-amber-500 shrink-0" />
+                        <span>Awaiting Review</span>
+                      </>
+                    )}
+                  </div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                    {submission.status === 'graded'
+                      ? 'Reviewed by Instructor'
+                      : 'Queued for instructor grading'}
+                  </div>
+                </div>
+
+                <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800">
+                  <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Submitted On
+                  </div>
+                  <div className="text-base font-bold font-mono text-slate-900 dark:text-white mt-1 tabular-nums">
+                    {submittedLocal.localTimeStr}
+                  </div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                    {submittedLocal.localDayStr} · {submittedLocal.timezoneLabel}
+                  </div>
+                </div>
+              </div>
+
+              {/* Instructor Written Comments */}
+              <div className="space-y-2.5">
+                <div className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <MessageSquareText className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                  <span>Instructor Comments</span>
+                </div>
+                {submission.feedback && submission.feedback.trim() ? (
+                  <div className="p-5 rounded-2xl bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/70 text-sm text-slate-800 dark:text-slate-100 leading-relaxed whitespace-pre-wrap">
+                    {submission.feedback}
+                  </div>
+                ) : (
+                  <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 text-xs sm:text-sm text-slate-500 dark:text-slate-400">
+                    Your submission has been recorded. Your instructor has not added written feedback comments yet.
+                  </div>
+                )}
+              </div>
+
+              {/* Student Submission Snapshot */}
+              <div className="space-y-2.5 pt-4 border-t border-slate-200 dark:border-slate-800">
+                <div className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+                  Your Submitted Work
+                </div>
+                <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-3 text-xs sm:text-sm">
+                  {submission.content && (
+                    <p className="text-slate-700 dark:text-slate-300 leading-relaxed whitespace-pre-wrap">
+                      {submission.content}
+                    </p>
+                  )}
+
+                  {submission.quizAnswers && submission.quizAnswers.length > 0 && (
+                    <div className="text-slate-600 dark:text-slate-300 font-mono">
+                      Responses recorded for {submission.quizAnswers.length} question
+                      {submission.quizAnswers.length === 1 ? '' : 's'}.
+                    </div>
+                  )}
+
+                  {submission.fileUrl && (
+                    <div>
+                      <a
+                        href={
+                          isExternalSubUrl
+                            ? submission.fileUrl
+                            : `${submission.fileUrl}${
+                                submission.fileUrl.includes('?') ? '&' : '?'
+                              }download=1`
+                        }
+                        download={!isExternalSubUrl ? submission.fileName || true : undefined}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-sky-700 dark:text-[#00F2FE] font-semibold hover:border-sky-400 transition-colors"
+                      >
+                        {isExternalSubUrl ? (
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        ) : (
+                          <FileDown className="w-3.5 h-3.5" />
+                        )}
+                        <span>{submission.fileName || submission.fileUrl}</span>
+                      </a>
+                    </div>
+                  )}
+
+                  {!submission.content &&
+                    !submission.fileUrl &&
+                    (!submission.quizAnswers || submission.quizAnswers.length === 0) && (
+                      <span className="text-slate-500 dark:text-slate-400">
+                        Submitted for assessment #{submission.assessmentId}.
+                      </span>
+                    )}
+                </div>
+              </div>
+            </div>
+
+            {/* Footer */}
+            <div className="flex flex-wrap items-center justify-between gap-3 px-6 sm:px-8 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40">
+              <button
+                type="button"
+                disabled={downloadingReportPdf}
+                onClick={() => handleDownloadReportCardPdf('all')}
+                className="px-4 py-2.5 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-700 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-50"
+              >
+                <FileDown className="w-3.5 h-3.5 text-[#0284C7] dark:text-[#00F2FE]" />
+                <span>Download Report Card PDF</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setFeedbackModalEntry(null)}
+                className="px-5 py-2.5 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all whitespace-nowrap"
+              >
+                Return to Portal
+              </button>
+            </div>
+          </div>
+        </section>
       </div>
     );
   }
@@ -837,16 +1235,54 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                 (s) => s.courseId === c.id
               ).length;
               const totalTasks = c.assignments.length;
+              const courseMeetings = getCourseMeetings(c);
+              const primaryMeeting = courseMeetings[0];
+              const courseZoomUrl =
+                getSafeHttpUrl(c.zoomLink) || getSafeHttpUrl(primaryMeeting?.joinUrl);
+              const hasExtZoom = Boolean(courseZoomUrl);
+              const meetingDual = primaryMeeting
+                ? formatScheduleWithUSReference({
+                    timeUtcOrIso: primaryMeeting.timeUtc,
+                    dayOfWeek: primaryMeeting.dayOfWeek,
+                    dateStr: primaryMeeting.dateStr,
+                    sourceTimezone: primaryMeeting.sourceTimezone,
+                    sourceTime: primaryMeeting.sourceTime,
+                    durationMinutes: primaryMeeting.durationMinutes || 90,
+                    isLiveNow: primaryMeeting.isLiveNow,
+                    targetTimezone: activeStudent.timezone,
+                    now: new Date(nowMs),
+                  })
+                : null;
+
+              const selectAndOpenCourse = () => {
+                setManualCoursePick(true);
+                setSelectedCourseId(c.id);
+                setActiveSubTab('overview');
+                const el = document.getElementById('student-course-workspace');
+                if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              };
+
               return (
                 <div
                   key={`enrolled-card-${c.id}`}
                   className={`p-4 sm:p-5 rounded-2xl border transition-all flex flex-col justify-between gap-4 ${
                     isSelected
                       ? 'bg-sky-50/70 dark:bg-[#0F2942]/80 border-[#0284C7] dark:border-[#00F2FE]/60 shadow-sm'
-                      : 'bg-slate-50 dark:bg-[#071120] border-slate-200 dark:border-slate-800'
+                      : 'bg-slate-50 dark:bg-[#071120] border-slate-200 dark:border-slate-800 hover:border-[#0284C7]/60 dark:hover:border-[#00F2FE]/40'
                   }`}
                 >
-                  <div className="space-y-2.5">
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={selectAndOpenCourse}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        selectAndOpenCourse();
+                      }
+                    }}
+                    className="space-y-2.5 cursor-pointer text-left focus:outline-none"
+                  >
                     <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
                       <span className="font-bold text-[#0284C7] dark:text-[#00F2FE] truncate">
                         {c.code} · {c.level}
@@ -856,7 +1292,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                       </span>
                     </div>
 
-                    <h4 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white leading-snug">
+                    <h4 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white leading-snug hover:text-[#0284C7] dark:hover:text-[#00F2FE] transition-colors">
                       {c.title}
                     </h4>
 
@@ -864,33 +1300,144 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                       Instructor: {c.instructorName}
                     </p>
 
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                      <span>{c.durationLabel || '12 Weeks'}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{c.videoArchives.length} Recordings</span>
-                      <span aria-hidden="true">·</span>
-                      <span>
-                        {totalTasks > 0
-                          ? `${courseSubmittedCount}/${totalTasks} Tasks`
-                          : `${c.modules.length} Modules`}
-                      </span>
-                    </div>
+                    {(() => {
+                      const cardLocalCompleted =
+                        moduleCompletionsByCourse[c.id] ??
+                        loadCompletedModuleIds(activeStudent.id, c.id);
+                      const cardProg = getCourseModuleProgress(
+                        c,
+                        cardLocalCompleted,
+                        mySubmissions
+                      );
+                      return (
+                        <div className="space-y-2 pt-0.5">
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                            <span>{c.durationLabel || '12 Weeks'}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{(c.videoArchives || []).filter((r) => isStaff || r.approvalStatus !== 'pending').length} Recordings</span>
+                            {totalTasks > 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>{courseSubmittedCount}/{totalTasks} Tasks</span>
+                              </>
+                            )}
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+                              <span className="font-semibold text-slate-700 dark:text-slate-300">
+                                {cardProg.allModulesCompleted
+                                  ? 'All Modules Completed · Certificate Ready'
+                                  : 'Module Progress'}
+                              </span>
+                              <span
+                                className={
+                                  cardProg.allModulesCompleted
+                                    ? 'font-bold text-emerald-600 dark:text-emerald-400'
+                                    : 'font-bold text-[#0284C7] dark:text-[#00F2FE]'
+                                }
+                              >
+                                {cardProg.completedCount}/{cardProg.totalCount} ({cardProg.percent}%)
+                              </span>
+                            </div>
+                            <div
+                              role="progressbar"
+                              aria-label={`${c.title} module completion progress`}
+                              aria-valuenow={cardProg.percent}
+                              aria-valuemin={0}
+                              aria-valuemax={100}
+                              className="w-full h-2.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden"
+                            >
+                              <div
+                                className={`h-full rounded-full transition-all duration-500 ease-out motion-reduce:transition-none ${
+                                  cardProg.allModulesCompleted
+                                    ? 'bg-emerald-500'
+                                    : 'bg-gradient-to-r from-[#0284C7] via-[#00F2FE] to-[#10B981]'
+                                }`}
+                                style={{ width: `${cardProg.percent}%` }}
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    {primaryMeeting && meetingDual ? (
+                      <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900/90 border border-sky-200/80 dark:border-[#00F2FE]/25 space-y-0.5 font-mono">
+                        <div className="flex items-center justify-between gap-2 text-[10px]">
+                          <span className="inline-flex items-center gap-1 font-bold text-[#0284C7] dark:text-[#00F2FE]">
+                            <Video className="w-3 h-3" />
+                            <span>Class Meeting</span>
+                          </span>
+                          <span
+                            className={`font-bold ${
+                              meetingDual.windowStatus === 'live'
+                                ? 'text-rose-500'
+                                : meetingDual.windowStatus === 'opening_soon'
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            {meetingDual.countdownLabel}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-semibold text-slate-800 dark:text-slate-200 tabular-nums truncate">
+                          {meetingDual.localDayStr} · {meetingDual.localTimeStr} ({meetingDual.studentTzShort})
+                        </div>
+                      </div>
+                    ) : hasExtZoom ? (
+                      <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900/90 border border-sky-200/80 dark:border-[#00F2FE]/25 text-[11px] font-mono text-[#0284C7] dark:text-[#00F2FE] font-semibold flex items-center gap-1.5">
+                        <Video className="w-3.5 h-3.5 shrink-0" />
+                        <span>Live Zoom Classroom Ready</span>
+                      </div>
+                    ) : (
+                      <div className="p-2 rounded-xl bg-white/70 dark:bg-slate-900/50 border border-slate-200/80 dark:border-slate-800 text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                        Class meeting link will appear here once posted
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200/70 dark:border-slate-800">
+                    {hasExtZoom && courseZoomUrl ? (
+                      <a
+                        href={courseZoomUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={() => {
+                          void recordAttendanceSilently(c.id, primaryMeeting?.id || 'zoom-live');
+                        }}
+                        className="flex-1 py-2 px-3 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all inline-flex items-center justify-center gap-1.5 whitespace-nowrap shadow-sm"
+                      >
+                        <Video className="w-3.5 h-3.5" />
+                        <span>Join Live Class</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    ) : primaryMeeting ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (primaryMeeting.eventObj && onJoinEventMeeting) {
+                            onJoinEventMeeting(primaryMeeting.eventObj);
+                          } else {
+                            onJoinClassWithAttendance(c.id, primaryMeeting.id);
+                          }
+                        }}
+                        className="flex-1 py-2 px-3 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all inline-flex items-center justify-center gap-1.5 whitespace-nowrap shadow-sm"
+                      >
+                        <Video className="w-3.5 h-3.5" />
+                        <span>Join Meeting</span>
+                      </button>
+                    ) : null}
+
                     <button
                       type="button"
-                      onClick={() => {
-                        setManualCoursePick(true);
-                        setSelectedCourseId(c.id);
-                        setActiveSubTab('overview');
-                        const el = document.getElementById('student-course-workspace');
-                        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                      }}
-                      className={`flex-1 py-2 px-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                      onClick={selectAndOpenCourse}
+                      className={`py-2 px-3 rounded-xl text-xs font-bold transition-all inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                        !primaryMeeting && !hasExtZoom ? 'flex-1 ' : ''
+                      }${
                         isSelected
                           ? 'bg-[#0284C7] dark:bg-[#00F2FE] text-white dark:text-slate-950'
-                          : 'bg-gradient-to-r from-[#00F2FE] to-[#10B981] text-slate-950 hover:brightness-110'
+                          : 'bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-700'
                       }`}
                     >
                       <BookOpen className="w-3.5 h-3.5" />
@@ -960,23 +1507,44 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {liveClassFeed.map((item) => {
-              const localInfo = formatToLocalTime(item.timeUtc, item.dayOfWeek);
+              const dual = formatScheduleWithUSReference({
+                timeUtcOrIso: item.timeUtc,
+                dayOfWeek: item.dayOfWeek,
+                dateStr: item.dateStr,
+                sourceTimezone: item.sourceTimezone,
+                sourceTime: item.sourceTime,
+                durationMinutes: item.durationMinutes || 90,
+                isLiveNow: item.isLiveNow,
+                targetTimezone: activeStudent.timezone,
+                now: new Date(nowMs),
+              });
+              const hasExternalZoom = Boolean(item.joinUrl && item.joinUrl.startsWith('http'));
               return (
                 <div
                   key={item.key}
-                  className="p-4 rounded-2xl bg-slate-50 dark:bg-[#071120] border border-slate-200 dark:border-slate-800 flex flex-col justify-between gap-3"
+                  className={`p-4 rounded-2xl border flex flex-col justify-between gap-3 transition-colors ${
+                    dual.windowStatus === 'live'
+                      ? 'bg-emerald-50/50 dark:bg-[#071923] border-emerald-400/60 dark:border-emerald-500/50'
+                      : 'bg-slate-50 dark:bg-[#071120] border-slate-200 dark:border-slate-800'
+                  }`}
                 >
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[10px] font-mono uppercase px-2 py-0.5 rounded bg-sky-500/15 text-sky-700 dark:text-[#00F2FE] font-bold">
                         {item.courseCode || 'LIVE CLASS'}
                       </span>
-                      {item.isLiveNow && (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-rose-600 dark:text-rose-400 text-[10px] font-bold">
-                          <Radio className="w-3 h-3 animate-pulse" />
-                          LIVE NOW
-                        </span>
-                      )}
+                      <span
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold font-mono ${
+                          dual.windowStatus === 'live'
+                            ? 'bg-rose-500/15 border border-rose-500/30 text-rose-600 dark:text-rose-400'
+                            : dual.windowStatus === 'opening_soon'
+                            ? 'bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                            : 'bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {dual.windowStatus === 'live' && <Radio className="w-3 h-3 animate-pulse" />}
+                        {dual.countdownLabel}
+                      </span>
                     </div>
 
                     <h4 className="text-sm font-bold text-slate-900 dark:text-white leading-snug">
@@ -987,13 +1555,28 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                       Instructor: {item.instructorName}
                     </p>
 
-                    <div className="text-[11px] font-mono text-slate-600 dark:text-slate-300">
-                      {item.dateStr ? `${item.dateStr} · ` : ''}
-                      {localInfo.localDayStr} · {localInfo.localTimeStr}
+                    <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800 space-y-0.5 font-mono">
+                      <div className="text-[11px] font-bold text-[#0284C7] dark:text-[#00F2FE] tabular-nums">
+                        Your Country Time: {dual.localDayStr} · {item.dateStr || dual.localDateStr} · {dual.localTimeStr}
+                      </div>
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                        Zone: {dual.studentTzShort} · US Class Time: {dual.usFormatted}
+                      </div>
                     </div>
 
-                    <div className="text-[10px] font-mono text-slate-400">
-                      Room ID: {item.meetingId}
+                    <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 flex items-center justify-between gap-2">
+                      <span>Room ID: {item.meetingId}</span>
+                      {hasExternalZoom && (
+                        <a
+                          href={item.joinUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-[#0284C7] dark:text-[#00F2FE] font-semibold hover:underline"
+                        >
+                          <span>Zoom Bridge</span>
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
                     </div>
                   </div>
 
@@ -1006,10 +1589,20 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                         onJoinClassWithAttendance(item.courseId, item.scheduleId);
                       }
                     }}
-                    className="w-full py-2.5 px-3 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all flex items-center justify-center gap-1.5 shadow-sm"
+                    className={`w-full py-2.5 px-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 shadow-sm ${
+                      dual.isLiveOrOpening
+                        ? 'text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 ring-2 ring-[#00F2FE]/40'
+                        : 'text-slate-950 bg-gradient-to-r from-sky-200 to-emerald-200 dark:from-[#00F2FE]/90 dark:to-[#10B981]/90 hover:brightness-110'
+                    }`}
                   >
                     <Video className="w-3.5 h-3.5" />
-                    <span>Join Meeting</span>
+                    <span>
+                      {dual.windowStatus === 'live'
+                        ? 'Join Live Class Now'
+                        : dual.windowStatus === 'opening_soon'
+                        ? 'Doors Open — Join Classroom'
+                        : 'Open Classroom & Zoom Link'}
+                    </span>
                   </button>
                 </div>
               );
@@ -1156,7 +1749,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
               { key: 'overview', label: 'Subject Overview', icon: BookOpen },
               {
                 key: 'lectures',
-                label: `Video Archive (${currentCourse.videoArchives.length})`,
+                label: `Video Archive (${currentCourseVisibleArchives.length})`,
                 icon: Video,
               },
               {
@@ -1174,7 +1767,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                 key: 'materials',
                 label: `Readings & PDFs (${
                   currentCourse.materials.length +
-                  currentCourse.videoArchives.filter((v) => v.supplementaryPdfUrl).length
+                  currentCourseVisibleArchives.filter((v) => v.supplementaryPdfUrl).length
                 })`,
                 icon: FileText,
               },
@@ -1204,59 +1797,205 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
             {/* 1. OVERVIEW & LIVE CLASS JOIN */}
             {activeSubTab === 'overview' && (
               <div className="space-y-6">
-                {currentCourse.schedules.length > 0 && (
-                  <div className="p-5 rounded-2xl bg-slate-50 dark:bg-gradient-to-r dark:from-[#0F2942] dark:to-[#0A192F] border border-sky-200 dark:border-[#00F2FE]/30 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                    <div>
-                      <div className="flex items-center gap-2 text-xs font-semibold text-rose-600 dark:text-rose-400 mb-1">
-                        <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping" />
-                        Live Course Session
+                {(() => {
+                  const selectedCourseMeetings = getCourseMeetings(currentCourse);
+                  const currentCourseZoomLink = getSafeHttpUrl(currentCourse.zoomLink);
+                  if (selectedCourseMeetings.length === 0) {
+                    if (currentCourseZoomLink) {
+                      return (
+                        <div className="p-5 rounded-2xl bg-slate-50 dark:bg-gradient-to-r dark:from-[#0F2942] dark:to-[#0A192F] border border-sky-200 dark:border-[#00F2FE]/30 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                          <div className="space-y-1">
+                            <div className="text-xs font-mono uppercase tracking-wider text-[#0284C7] dark:text-[#00F2FE] font-bold flex items-center gap-1.5">
+                              <Video className="w-4 h-4" />
+                              <span>Course Zoom Classroom · {currentCourse.title}</span>
+                            </div>
+                            <p className="text-xs text-slate-600 dark:text-slate-300">
+                              Instructor: {currentCourse.instructorName}
+                            </p>
+                          </div>
+                          <a
+                            href={currentCourseZoomLink}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={() => {
+                              void recordAttendanceSilently(currentCourse.id, 'zoom-live');
+                            }}
+                            className="px-5 py-2.5 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all shadow-md inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
+                          >
+                            <Video className="w-4 h-4" />
+                            <span>Join Live Class</span>
+                            <ExternalLink className="w-3.5 h-3.5" />
+                          </a>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-950/60 border border-dashed border-slate-300 dark:border-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="space-y-1">
+                          <div className="text-xs font-mono uppercase tracking-wider text-[#0284C7] dark:text-[#00F2FE] font-bold flex items-center gap-1.5">
+                            <Video className="w-4 h-4" />
+                            <span>Course Class Meeting · {currentCourse.title}</span>
+                          </div>
+                          <p className="text-xs text-slate-600 dark:text-slate-300">
+                            No Zoom meeting link has been attached to this course yet. Once your instructor posts the class meeting link, your Join Live Class button will appear right here.
+                          </p>
+                        </div>
                       </div>
-                      <h4 className="text-base font-bold text-slate-900 dark:text-white">
-                        {currentCourse.schedules[0].title}
-                      </h4>
-                      <p className="text-xs font-medium text-emerald-700 dark:text-emerald-400 mt-0.5">
-                        Instructor:{' '}
-                        {currentCourse.schedules[0].instructorName || currentCourse.instructorName}
-                      </p>
-                      <p className="text-xs text-slate-600 dark:text-slate-300 font-mono mt-0.5">
-                        {
-                          formatToLocalTime(
-                            currentCourse.schedules[0].timeUtc,
-                            currentCourse.schedules[0].dayOfWeek
-                          ).localTimeStr
-                        }{' '}
-                        (
-                        {
-                          formatToLocalTime(
-                            currentCourse.schedules[0].timeUtc,
-                            currentCourse.schedules[0].dayOfWeek
-                          ).localDayStr
-                        }
-                        ) · {currentCourse.schedules[0].durationMinutes} mins
-                      </p>
+                    );
+                  }
+                  return (
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                          <Video className="w-4 h-4 text-[#0284C7] dark:text-[#00F2FE]" />
+                          <span>Class Meeting &amp; Join Links · {currentCourse.title}</span>
+                        </h4>
+                        <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                          {selectedCourseMeetings.length} Scheduled {selectedCourseMeetings.length === 1 ? 'Session' : 'Sessions'}
+                        </span>
+                      </div>
+                      {selectedCourseMeetings.map((sch) => {
+                        const dual = formatScheduleWithUSReference({
+                          timeUtcOrIso: sch.timeUtc,
+                          dayOfWeek: sch.dayOfWeek,
+                          dateStr: sch.dateStr,
+                          sourceTimezone: sch.sourceTimezone,
+                          sourceTime: sch.sourceTime,
+                          durationMinutes: sch.durationMinutes || 90,
+                          isLiveNow: sch.isLiveNow,
+                          targetTimezone: activeStudent.timezone,
+                          now: new Date(nowMs),
+                        });
+                        const resolvedJoinUrl = getSafeHttpUrl(sch.joinUrl) || currentCourseZoomLink;
+                        const hasExtZoom = Boolean(resolvedJoinUrl);
+                        return (
+                          <div
+                            key={sch.key}
+                            className="p-5 rounded-2xl bg-slate-50 dark:bg-gradient-to-r dark:from-[#0F2942] dark:to-[#0A192F] border border-sky-200 dark:border-[#00F2FE]/30 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                          >
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap items-center gap-2 text-xs font-semibold mb-1">
+                                <span
+                                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded font-mono text-[11px] ${
+                                    dual.windowStatus === 'live'
+                                      ? 'bg-rose-500/15 text-rose-600 dark:text-rose-400'
+                                      : dual.windowStatus === 'opening_soon'
+                                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                      : 'bg-sky-500/10 text-[#0284C7] dark:text-[#00F2FE]'
+                                  }`}
+                                >
+                                  {dual.isLiveOrOpening && (
+                                    <span className="w-2 h-2 rounded-full bg-current animate-ping" />
+                                  )}
+                                  {dual.countdownLabel}
+                                </span>
+                                <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                                  {sch.durationMinutes || 90} mins · ID: {sch.meetingId}
+                                  {sch.passcode ? ` · PIN: ${sch.passcode}` : ''}
+                                </span>
+                              </div>
+                              <h4 className="text-base font-bold text-slate-900 dark:text-white">
+                                {sch.title}
+                              </h4>
+                              <p className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                                Instructor: {sch.instructorName || currentCourse.instructorName}
+                              </p>
+                              <p className="text-xs text-[#0284C7] dark:text-[#00F2FE] font-bold font-mono tabular-nums">
+                                Your Country Time: {dual.localDayStr} ({dual.localDateStr}) · {dual.localTimeStr} · {dual.studentTzShort}
+                              </p>
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                                US Class Reference: {dual.usFormatted}
+                              </p>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              {hasExtZoom && resolvedJoinUrl && (
+                                <a
+                                  href={resolvedJoinUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  onClick={() => {
+                                    void recordAttendanceSilently(currentCourse.id, sch.id);
+                                  }}
+                                  className="px-5 py-2.5 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all shadow-md inline-flex items-center gap-2 whitespace-nowrap"
+                                >
+                                  <Video className="w-4 h-4" />
+                                  <span>Join Live Class</span>
+                                  <ExternalLink className="w-3.5 h-3.5" />
+                                </a>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (sch.kind === 'event' && sch.eventObj && onJoinEventMeeting) {
+                                    onJoinEventMeeting(sch.eventObj);
+                                  } else {
+                                    onJoinClassWithAttendance(currentCourse.id, sch.id);
+                                  }
+                                }}
+                                className={
+                                  hasExtZoom
+                                    ? 'px-4 py-2.5 rounded-xl text-xs font-semibold text-[#0284C7] dark:text-[#00F2FE] bg-white dark:bg-slate-900 border border-sky-200 dark:border-slate-700 hover:bg-sky-50 inline-flex items-center gap-1.5 whitespace-nowrap'
+                                    : 'px-5 py-2.5 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all shadow-md flex items-center gap-2 whitespace-nowrap'
+                                }
+                              >
+                                <Video className="w-4 h-4" />
+                                <span>
+                                  {hasExtZoom
+                                    ? 'Open Portal Classroom'
+                                    : dual.isLiveOrOpening
+                                    ? 'Join Live Now'
+                                    : 'Join Meeting'}
+                                </span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
+                  );
+                })()}
 
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onJoinClassWithAttendance(currentCourse.id, currentCourse.schedules[0].id)
-                      }
-                      className="px-5 py-2.5 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all shadow-md flex items-center gap-2 whitespace-nowrap"
+                {(() => {
+                  const currentModuleProgress = getCourseModuleProgress(
+                    currentCourse,
+                    completedModuleIds,
+                    mySubmissions
+                  );
+                  return (
+                    <div className="space-y-4">
+                  <div className="space-y-2 mb-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h4 className="text-sm font-bold text-slate-900 dark:text-white">
+                        Course Modules &amp; Post-Module Assessments
+                      </h4>
+                      <span
+                        className={`text-xs font-mono font-semibold tabular-nums ${
+                          currentModuleProgress.allModulesCompleted
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        {currentModuleProgress.completedCount} / {currentModuleProgress.totalCount} Modules Completed ({currentModuleProgress.percent}%)
+                      </span>
+                    </div>
+                    <div
+                      role="progressbar"
+                      aria-label={`${currentCourse.title} module completion progress`}
+                      aria-valuenow={currentModuleProgress.percent}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      className="w-full h-2.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden"
                     >
-                      <Video className="w-4 h-4" />
-                      Join Meeting
-                    </button>
-                  </div>
-                )}
-
-                <div>
-                  <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-                    <h4 className="text-sm font-bold text-slate-900 dark:text-white">
-                      Course Modules &amp; Post-Module Assessments
-                    </h4>
-                    <span className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                      {completedModuleIds.length} / {currentCourse.modules.length} Modules Completed
-                    </span>
+                      <div
+                        className={`h-full rounded-full transition-all duration-500 ease-out motion-reduce:transition-none ${
+                          currentModuleProgress.allModulesCompleted
+                            ? 'bg-emerald-500'
+                            : 'bg-gradient-to-r from-[#0284C7] via-[#00F2FE] to-[#10B981]'
+                        }`}
+                        style={{ width: `${currentModuleProgress.percent}%` }}
+                      />
+                    </div>
                   </div>
 
                   {activeQuiz && !isViewerMode && (
@@ -1301,17 +2040,23 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                         const next = isCompleted
                           ? completedModuleIds.filter((id) => id !== m.id)
                           : [...completedModuleIds, m.id];
-                        setCompletedModuleIds(
-                          saveCompletedModuleIds(activeStudent.id, currentCourse.id, next)
-                        );
+                        const saved = saveCompletedModuleIds(activeStudent.id, currentCourse.id, next);
+                        setCompletedModuleIds(saved);
+                        setModuleCompletionsByCourse((prev) => ({
+                          ...prev,
+                          [currentCourse.id]: saved,
+                        }));
                       };
 
                       const launchQuiz = () => {
                         if (!isCompleted && !isViewerMode) {
                           const next = [...completedModuleIds, m.id];
-                          setCompletedModuleIds(
-                            saveCompletedModuleIds(activeStudent.id, currentCourse.id, next)
-                          );
+                          const saved = saveCompletedModuleIds(activeStudent.id, currentCourse.id, next);
+                          setCompletedModuleIds(saved);
+                          setModuleCompletionsByCourse((prev) => ({
+                            ...prev,
+                            [currentCourse.id]: saved,
+                          }));
                         }
                         handleStartQuiz(moduleQuiz);
                       };
@@ -1388,7 +2133,18 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                       );
                     })}
                   </div>
+
+                  <div className="pt-2">
+                    <CourseCertificateCard
+                      student={activeStudent}
+                      course={currentCourse}
+                      progress={currentModuleProgress}
+                      submissions={mySubmissions}
+                    />
+                  </div>
                 </div>
+                  );
+                })()}
               </div>
             )}
 
@@ -1935,6 +2691,20 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
 
                 return (
                   <div className="space-y-6">
+                    {currentCourse && (
+                      <CourseCertificateCard
+                        student={activeStudent}
+                        course={currentCourse}
+                        progress={getCourseModuleProgress(
+                          currentCourse,
+                          completedModuleIds,
+                          mySubmissions
+                        )}
+                        submissions={mySubmissions}
+                        compact
+                      />
+                    )}
+
                     {/* Grading Overview & Report Card Export Bar */}
                     <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                       <div>
@@ -2251,12 +3021,12 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
             {/* 5. MATERIALS & LECTURE SUPPLEMENTARY PDFs */}
             {activeSubTab === 'materials' && (
               <div className="space-y-4">
-                {currentCourse.videoArchives.some((rec) => rec.supplementaryPdfUrl) && (
+                {currentCourseVisibleArchives.some((rec) => rec.supplementaryPdfUrl) && (
                   <div className="space-y-2.5">
                     <div className="text-xs font-bold uppercase tracking-wider font-mono text-[#0284C7] dark:text-[#00F2FE]">
                       Lecture Supplementary Materials (PDF)
                     </div>
-                    {currentCourse.videoArchives
+                    {currentCourseVisibleArchives
                       .filter((rec) => rec.supplementaryPdfUrl)
                       .map((rec) => (
                         <div
@@ -2348,216 +3118,6 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
           </div>
         </div>
       ) : null}
-
-      {/* Instructor Feedback Modal */}
-      {feedbackModalEntry && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-sm overflow-y-auto"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="instructor-feedback-modal-title"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setFeedbackModalEntry(null);
-          }}
-        >
-          {(() => {
-            const { submission } = feedbackModalEntry;
-            const numericScore = submission.grade ?? submission.quizScore;
-            const hasScore = typeof numericScore === 'number';
-            const percent =
-              hasScore && submission.maxPoints > 0
-                ? Math.round((numericScore / submission.maxPoints) * 100)
-                : null;
-            const submittedLocal = formatToLocalTime(submission.submittedAt);
-            const isExternalSubUrl = Boolean(
-              submission.fileUrl &&
-                /^https?:\/\//i.test(submission.fileUrl) &&
-                !submission.fileUrl.includes('/api/docs/')
-            );
-
-            return (
-              <div className="w-full max-w-2xl rounded-2xl bg-white dark:bg-[#0B1C34] border border-slate-200 dark:border-slate-700/80 shadow-2xl overflow-hidden my-6">
-                {/* Header */}
-                <div className="flex items-start justify-between gap-4 px-6 py-5 border-b border-slate-200 dark:border-slate-800">
-                  <div className="min-w-0">
-                    <div className="text-xs font-mono text-[#0284C7] dark:text-[#00F2FE] flex flex-wrap items-center gap-2">
-                      {feedbackModalEntry.courseCode && <span>{feedbackModalEntry.courseCode}</span>}
-                      {feedbackModalEntry.courseCode && <span aria-hidden="true">·</span>}
-                      <span className="capitalize">{feedbackModalEntry.assessmentType}</span>
-                    </div>
-                    <h3
-                      id="instructor-feedback-modal-title"
-                      className="text-lg font-bold text-slate-900 dark:text-white mt-1 leading-snug"
-                    >
-                      {feedbackModalEntry.assessmentTitle}
-                    </h3>
-                    {feedbackModalEntry.courseTitle && (
-                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                        {feedbackModalEntry.courseTitle}
-                      </p>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setFeedbackModalEntry(null)}
-                    aria-label="Close instructor feedback"
-                    className="p-2 rounded-xl text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-
-                <div className="p-6 space-y-5">
-                  {/* Score & Status Bento Bar */}
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800">
-                      <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                        Grade &amp; Score
-                      </div>
-                      <div className="text-xl font-bold font-mono text-[#0284C7] dark:text-[#00F2FE] mt-1 tabular-nums">
-                        {hasScore ? `${numericScore} / ${submission.maxPoints}` : 'Pending'}
-                      </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
-                        {percent !== null
-                          ? `${percent}% Achieved`
-                          : `Out of ${submission.maxPoints} pts`}
-                      </div>
-                    </div>
-
-                    <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800">
-                      <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                        Evaluation Status
-                      </div>
-                      <div className="mt-1.5 flex items-center gap-1.5 text-sm font-bold text-slate-900 dark:text-white">
-                        {submission.status === 'graded' ? (
-                          <>
-                            <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
-                            <span>Graded</span>
-                          </>
-                        ) : (
-                          <>
-                            <Clock className="w-4 h-4 text-amber-500 shrink-0" />
-                            <span>Awaiting Review</span>
-                          </>
-                        )}
-                      </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                        {submission.status === 'graded'
-                          ? 'Reviewed by Instructor'
-                          : 'Queued for instructor grading'}
-                      </div>
-                    </div>
-
-                    <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800">
-                      <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                        Submitted On
-                      </div>
-                      <div className="text-sm font-bold font-mono text-slate-900 dark:text-white mt-1 tabular-nums">
-                        {submittedLocal.localTimeStr}
-                      </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-                        {submittedLocal.localDayStr} · {submittedLocal.timezoneLabel}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Instructor Written Comments */}
-                  <div className="space-y-2">
-                    <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                      <MessageSquareText className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                      <span>Instructor Comments</span>
-                    </div>
-                    {submission.feedback && submission.feedback.trim() ? (
-                      <div className="p-4 rounded-xl bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/70 text-sm text-slate-800 dark:text-slate-100 leading-relaxed whitespace-pre-wrap">
-                        {submission.feedback}
-                      </div>
-                    ) : (
-                      <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                        Your submission has been recorded. Your instructor has not added written feedback comments yet.
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Student Submission Snapshot */}
-                  <div className="space-y-2 pt-3 border-t border-slate-200 dark:border-slate-800">
-                    <div className="text-xs font-bold text-slate-900 dark:text-white">
-                      Your Submitted Work
-                    </div>
-                    <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-3 text-xs">
-                      {submission.content && (
-                        <p className="text-slate-700 dark:text-slate-300 leading-relaxed whitespace-pre-wrap">
-                          {submission.content}
-                        </p>
-                      )}
-
-                      {submission.quizAnswers && submission.quizAnswers.length > 0 && (
-                        <div className="text-slate-600 dark:text-slate-300 font-mono">
-                          Responses recorded for {submission.quizAnswers.length} question
-                          {submission.quizAnswers.length === 1 ? '' : 's'}.
-                        </div>
-                      )}
-
-                      {submission.fileUrl && (
-                        <div>
-                          <a
-                            href={
-                              isExternalSubUrl
-                                ? submission.fileUrl
-                                : `${submission.fileUrl}${
-                                    submission.fileUrl.includes('?') ? '&' : '?'
-                                  }download=1`
-                            }
-                            download={!isExternalSubUrl ? submission.fileName || true : undefined}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-sky-700 dark:text-[#00F2FE] font-semibold hover:border-sky-400 transition-colors"
-                          >
-                            {isExternalSubUrl ? (
-                              <ExternalLink className="w-3.5 h-3.5" />
-                            ) : (
-                              <FileDown className="w-3.5 h-3.5" />
-                            )}
-                            <span>{submission.fileName || submission.fileUrl}</span>
-                          </a>
-                        </div>
-                      )}
-
-                      {!submission.content &&
-                        !submission.fileUrl &&
-                        (!submission.quizAnswers || submission.quizAnswers.length === 0) && (
-                          <span className="text-slate-500 dark:text-slate-400">
-                            Submitted for assessment #{submission.assessmentId}.
-                          </span>
-                        )}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Footer */}
-                <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40">
-                  <button
-                    type="button"
-                    disabled={downloadingReportPdf}
-                    onClick={() => handleDownloadReportCardPdf('all')}
-                    className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-800 dark:text-slate-100 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-300 dark:border-slate-700 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-50"
-                  >
-                    <FileDown className="w-3.5 h-3.5 text-[#0284C7] dark:text-[#00F2FE]" />
-                    <span>Download Report Card PDF</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setFeedbackModalEntry(null)}
-                    className="px-5 py-2 rounded-xl text-xs font-bold text-slate-950 bg-gradient-to-r from-[#00F2FE] to-[#10B981] hover:brightness-110 transition-all whitespace-nowrap"
-                  >
-                    Close
-                  </button>
-                </div>
-              </div>
-            );
-          })()}
-        </div>
-      )}
       </div>
     </div>
   );
